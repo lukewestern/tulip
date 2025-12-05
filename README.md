@@ -2,15 +2,6 @@
 
 A Lagrangian Particle Dispersion Model (LPDM) for calculating atmospheric footprints and transport using backward trajectory integration.
 
-## Features
-
-- **Advanced Turbulence Parameterization**: Hanna (1982) scheme with stability-dependent formulations
-- **High-Performance Meteorological Data Caching**: Ultra-fast temporal interpolation with cross-day support
-- **Boundary Layer Physics**: Proper PBL-top interaction with entrainment modeling
-- **Flexible Grid Resolution**: Configurable horizontal and vertical grid spacing
-- **Multiple Met Data Sources**: Support for MERRA-2 and GEOS-FP meteorological data
-- **Height-Weighted Footprints**: STILT-like approach emphasizing surface influence
-
 ## Installation
 
 ### From source
@@ -106,6 +97,8 @@ python download_met_data.py geosfp 2020-01-01 2020-01-31 --output /path/to/geosf
 python download_met_data.py merra2 2020-01-01 2020-01-03 --lat 10 70 --lon 80 180 --output /path/
 ```
 
+Note that the ultimate directory must be named either merra2 or geosfp.
+
 ### Python API
 
 ```python
@@ -192,27 +185,6 @@ Calculate atmospheric footprint using backward LPDM.
 
 **Returns:**
 - `FootprintGrid` object with accumulated residence times
-
-### Turbulence Schemes
-
-#### Hanna (1982)
-Physically-based parameterization with:
-- Stability-dependent formulations (stable, neutral, unstable)
-- Boundary layer and free troposphere treatments
-- Convective velocity scaling
-- Coriolis effects
-
-#### Default
-Simple constant turbulence parameters for testing.
-
-## Scientific Background
-
-TULIP implements a backward Lagrangian particle dispersion model following principles from:
-
-- **Hanna (1982)**: Turbulence parameterization in the boundary layer
-- **Lin et al. (2003)**: STILT model footprint calculation approach
-- **Brown (1973)**: Free troposphere turbulence
-- **FLEXPART**: PBL-top entrainment modeling
 
 ## License
 

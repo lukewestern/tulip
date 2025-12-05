@@ -60,7 +60,6 @@ def main():
         receptor_height=release_height,
         resolution_x=0.352,        # ~40 km longitude resolution 
         resolution_y=0.234,        # ~26 km latitude resolution
-        steps_per_hour=12,         # Accumulation frequency
         n_particles=20000,         # Number of particles
         start_time=release_time,   # Explicit start time
         duration_hours=24*20,      # 20 days backward
