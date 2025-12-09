@@ -3,7 +3,49 @@
 import numpy as np
 import pandas as pd
 import xarray as xr
+import os
 from .utils import degrees_to_meters
+
+
+def open_met_file(filepath):
+    """
+    Open meteorological file (NetCDF or Zarr) automatically
+    
+    Tries to open as Zarr first (if .zarr file exists), otherwise falls back to NetCDF.
+    
+    Args:
+        filepath: Path with or without extension. Will check for .zarr then .nc4
+        
+    Returns:
+        xarray.Dataset
+    """
+    # If filepath has .nc4 extension, check if .zarr equivalent exists
+    if filepath.endswith('.nc4'):
+        zarr_path = filepath.replace('.nc4', '.zarr')
+        if os.path.exists(zarr_path):
+            return xr.open_zarr(zarr_path)
+        elif os.path.exists(filepath):
+            return xr.open_dataset(filepath)
+        else:
+            raise FileNotFoundError(f"Neither {zarr_path} nor {filepath} found")
+    
+    # If filepath already has .zarr extension
+    elif filepath.endswith('.zarr'):
+        if os.path.exists(filepath):
+            return xr.open_zarr(filepath)
+        else:
+            raise FileNotFoundError(f"Zarr store {filepath} not found")
+    
+    # No extension - try .zarr first, then .nc4
+    else:
+        zarr_path = filepath + '.zarr'
+        nc4_path = filepath + '.nc4'
+        if os.path.exists(zarr_path):
+            return xr.open_zarr(zarr_path)
+        elif os.path.exists(nc4_path):
+            return xr.open_dataset(nc4_path)
+        else:
+            raise FileNotFoundError(f"Neither {zarr_path} nor {nc4_path} found")
 
 
 class UltraFastMetDataCache:
@@ -68,7 +110,7 @@ class UltraFastMetDataCache:
             for hour in ['0000', '0300', '0600', '0900', '1200', '1500', '1800', '2100']:
                 wind_file = f"{self.met_dir}/{self.wind_fn_prefix}{date_str}_{hour}.V01.nc4"
                 try:
-                    ds = xr.open_dataset(wind_file)
+                    ds = open_met_file(wind_file)
                     ds = ds.sel(lat=slice(self.lat_min, self.lat_max), 
                                lon=slice(self.lon_min, self.lon_max))
                     ds_met_list.append(ds)
@@ -80,7 +122,7 @@ class UltraFastMetDataCache:
                 time_str = f"{hour:02d}30"
                 pblh_file = f"{self.met_dir}/{self.pblh_fn_prefix}{date_str}_{time_str}.V01.nc4"
                 try:
-                    ds = xr.open_dataset(pblh_file)
+                    ds = open_met_file(pblh_file)
                     ds = ds.sel(lat=slice(self.lat_min, self.lat_max), 
                                lon=slice(self.lon_min, self.lon_max))
                     ds_surf_list.append(ds)
@@ -100,8 +142,8 @@ class UltraFastMetDataCache:
             pblh_file = f"{self.met_dir}/{self.pblh_fn_prefix}{date_str}.nc4"
             
             try:
-                ds_met = xr.open_dataset(wind_file)
-                ds_surf = xr.open_dataset(pblh_file)
+                ds_met = open_met_file(wind_file)
+                ds_surf = open_met_file(pblh_file)
             except FileNotFoundError as e:
                 raise FileNotFoundError(f"Could not find meteorological data for {date_str}: {e}")
             

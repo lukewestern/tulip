@@ -111,15 +111,17 @@ def download_file_with_auth(session, url, output_path, max_retries=3):
     return False
 
 
-def subset_file(filepath, variables, lat_bounds, lon_bounds):
+def subset_file(filepath, variables, lat_bounds, lon_bounds, convert_to_zarr=False):
     """
     Subset netCDF file to reduce size (only specified domain and variables)
+    Optionally convert to Zarr format for faster regional access
     
     Args:
         filepath: Path to netCDF file
         variables: List of variable names to keep
         lat_bounds: Tuple (lat_min, lat_max)
         lon_bounds: Tuple (lon_min, lon_max)
+        convert_to_zarr: If True, save as Zarr instead of NetCDF
     """
     if not HAS_XARRAY:
         print(f"    ⚠️ xarray not available - skipping subsetting")
@@ -144,20 +146,69 @@ def subset_file(filepath, variables, lat_bounds, lon_bounds):
             lon=slice(lon_bounds[0], lon_bounds[1])
         )
         
-        # Save subset (overwrite original)
-        temp_path = filepath + '.subset'
-        ds_subset.to_netcdf(temp_path)
-        
-        # Get file sizes
-        original_size = os.path.getsize(filepath) / 1024 / 1024  # MB
-        subset_size = os.path.getsize(temp_path) / 1024 / 1024   # MB
-        
-        # Replace original with subset
-        ds.close()
-        ds_subset.close()
-        os.replace(temp_path, filepath)
-        
-        print(f"    ✂️ Reduced from {original_size:.1f}MB to {subset_size:.1f}MB ({subset_size/original_size*100:.1f}%)")
+        if convert_to_zarr:
+            # Convert to Zarr with optimal chunking for regional access
+            zarr_path = filepath.replace('.nc4', '.zarr')
+            
+            # Define chunks optimized for regional spatial reads
+            # Keep time and vertical together, chunk spatially
+            chunks = {
+                'time': -1 if 'time' in ds_subset.dims else None,
+                'lev': -1 if 'lev' in ds_subset.dims else None,
+                'lat': 60 if 'lat' in ds_subset.dims else None,
+                'lon': 100 if 'lon' in ds_subset.dims else None,
+            }
+            chunks = {k: v for k, v in chunks.items() if v is not None}
+            
+            # Create compression encoding for all variables
+            # Use Zarr v3 codecs API
+            from zarr.codecs import BloscCodec
+            compressor = BloscCodec(cname='zstd', clevel=4, shuffle='shuffle')
+            
+            encoding = {}
+            for var in available_vars:
+                encoding[var] = {'compressor': compressor}
+            
+            # Rechunk and save to Zarr with compression
+            ds_rechunked = ds_subset.chunk(chunks)
+            ds_rechunked.to_zarr(zarr_path, mode='w', consolidated=True, encoding=encoding)
+            
+            # Get sizes
+            original_size = os.path.getsize(filepath) / 1024 / 1024  # MB
+            
+            # Calculate zarr size (sum all files in zarr directory)
+            zarr_size = sum(
+                os.path.getsize(os.path.join(dirpath, filename))
+                for dirpath, dirnames, filenames in os.walk(zarr_path)
+                for filename in filenames
+            ) / 1024 / 1024
+            
+            # Clean up
+            ds.close()
+            ds_subset.close()
+            os.remove(filepath)  # Remove original NetCDF
+            
+            print(f"    📦 Converted to Zarr: {original_size:.1f}MB → {zarr_size:.1f}MB ({zarr_size/original_size*100:.1f}%)")
+            
+        else:
+            # Save as compressed NetCDF
+            # Create compression encoding for all variables
+            encoding = {var: {'zlib': True, 'complevel': 4} for var in available_vars}
+            
+            # Save subset with compression (overwrite original)
+            temp_path = filepath + '.subset'
+            ds_subset.to_netcdf(temp_path, encoding=encoding)
+            
+            # Get file sizes
+            original_size = os.path.getsize(filepath) / 1024 / 1024  # MB
+            subset_size = os.path.getsize(temp_path) / 1024 / 1024   # MB
+            
+            # Replace original with subset
+            ds.close()
+            ds_subset.close()
+            os.replace(temp_path, filepath)
+            
+            print(f"    ✂️ Reduced from {original_size:.1f}MB to {subset_size:.1f}MB ({subset_size/original_size*100:.1f}%)")
         
     except Exception as e:
         print(f"    ⚠️ Subsetting failed: {e}")
@@ -167,7 +218,7 @@ def subset_file(filepath, variables, lat_bounds, lon_bounds):
 # MERRA-2 Downloader
 # ============================================================================
 
-def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, verbose=True):
+def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, verbose=True, convert_to_zarr=False):
     """
     Download MERRA-2 data with only variables used in LPDM
     
@@ -182,6 +233,7 @@ def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
         lon_bounds: Tuple (lon_min, lon_max)
         output_dir: Directory to save downloaded files
         verbose: Whether to print progress messages
+        convert_to_zarr: If True, convert to Zarr format (recommended for global data)
         
     Returns:
         bool: True if all downloads succeeded, False otherwise
@@ -253,7 +305,7 @@ def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
             
             if download_file_with_auth(session, url, output_path):
                 success_count += 1
-                subset_file(output_path, variables_to_download[file_type], lat_bounds, lon_bounds)
+                subset_file(output_path, variables_to_download[file_type], lat_bounds, lon_bounds, convert_to_zarr)
             else:
                 if verbose:
                     print(f"  ❌ Failed to download {filename}")
@@ -324,7 +376,7 @@ def build_geosfp_urls(product_key, date_obj, hour):
 
 
 def resolve_and_download(session, product_key, date_obj, hour, output_dir, 
-                        variables_to_subset, lat_bounds, lon_bounds, verbose=True):
+                        variables_to_subset, lat_bounds, lon_bounds, convert_to_zarr=False, verbose=True):
     """
     Try multiple candidate URLs and download the first that succeeds
     
@@ -337,6 +389,7 @@ def resolve_and_download(session, product_key, date_obj, hour, output_dir,
         variables_to_subset: List of variables to keep
         lat_bounds: Tuple (lat_min, lat_max)
         lon_bounds: Tuple (lon_min, lon_max)
+        convert_to_zarr: If True, convert to Zarr format
         verbose: Whether to print messages
         
     Returns:
@@ -356,7 +409,7 @@ def resolve_and_download(session, product_key, date_obj, hour, output_dir,
             head = session.head(url, allow_redirects=True, timeout=30)
             if head.status_code == 200:
                 if download_file_with_auth(session, url, output_path):
-                    subset_file(output_path, variables_to_subset, lat_bounds, lon_bounds)
+                    subset_file(output_path, variables_to_subset, lat_bounds, lon_bounds, convert_to_zarr)
                     return True
                 return False
         except:
@@ -367,7 +420,7 @@ def resolve_and_download(session, product_key, date_obj, hour, output_dir,
     return False
 
 
-def download_geosfp(start_date, end_date, lat_bounds, lon_bounds, output_dir, verbose=True):
+def download_geosfp(start_date, end_date, lat_bounds, lon_bounds, output_dir, verbose=True, convert_to_zarr=False):
     """
     Download GEOS-FP data with only variables used in LPDM
     
@@ -382,6 +435,7 @@ def download_geosfp(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
         lon_bounds: Tuple (lon_min, lon_max)
         output_dir: Directory to save downloaded files
         verbose: Whether to print progress messages
+        convert_to_zarr: If True, convert to Zarr format (recommended for global data)
         
     Returns:
         bool: True if all downloads succeeded, False otherwise
@@ -428,7 +482,7 @@ def download_geosfp(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
         for hour in hours_3d:
             total_count += 1
             if resolve_and_download(session, '3d', current_date, hour, output_dir, 
-                                   variables_to_download['3d'], lat_bounds, lon_bounds, verbose):
+                                   variables_to_download['3d'], lat_bounds, lon_bounds, convert_to_zarr, verbose):
                 success_count += 1
 
         # Download 2D flux files
@@ -437,7 +491,7 @@ def download_geosfp(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
         for hour in hours_2d:
             total_count += 1
             if resolve_and_download(session, '2d_flx', current_date, hour, output_dir,
-                                   variables_to_download['2d_flx'], lat_bounds, lon_bounds, verbose):
+                                   variables_to_download['2d_flx'], lat_bounds, lon_bounds, convert_to_zarr, verbose):
                 success_count += 1
 
         current_date += timedelta(days=1)
@@ -477,7 +531,7 @@ class ProgressCounter:
 
 
 def download_geosfp_single_day(date_obj, lat_bounds, lon_bounds, output_dir, 
-                               username, password, progress, verbose=True):
+                               username, password, progress, convert_to_zarr=False, verbose=True):
     """
     Download GEOS-FP data for a single day (used by parallel downloader)
     
@@ -489,6 +543,7 @@ def download_geosfp_single_day(date_obj, lat_bounds, lon_bounds, output_dir,
         username: NASA Earthdata username
         password: NASA Earthdata password
         progress: ProgressCounter object
+        convert_to_zarr: If True, convert to Zarr format
         verbose: Whether to print messages
         
     Returns:
@@ -520,7 +575,7 @@ def download_geosfp_single_day(date_obj, lat_bounds, lon_bounds, output_dir,
     for hour in hours_3d:
         day_total += 1
         ok = resolve_and_download(session, '3d', date_obj, hour, output_dir,
-                                 variables_to_download['3d'], lat_bounds, lon_bounds, verbose=False)
+                                 variables_to_download['3d'], lat_bounds, lon_bounds, convert_to_zarr, verbose=False)
         if ok:
             day_success += 1
         progress.increment(ok)
@@ -529,7 +584,7 @@ def download_geosfp_single_day(date_obj, lat_bounds, lon_bounds, output_dir,
     for hour in hours_2d:
         day_total += 1
         ok = resolve_and_download(session, '2d_flx', date_obj, hour, output_dir,
-                                 variables_to_download['2d_flx'], lat_bounds, lon_bounds, verbose=False)
+                                 variables_to_download['2d_flx'], lat_bounds, lon_bounds, convert_to_zarr, verbose=False)
         if ok:
             day_success += 1
         progress.increment(ok)
@@ -540,7 +595,7 @@ def download_geosfp_single_day(date_obj, lat_bounds, lon_bounds, output_dir,
 
 
 def download_geosfp_parallel(start_date, end_date, lat_bounds, lon_bounds, 
-                             output_dir, max_workers=5, verbose=True):
+                             output_dir, max_workers=5, verbose=True, convert_to_zarr=False):
     """
     Download GEOS-FP data in parallel (multiple days simultaneously)
     
@@ -553,6 +608,7 @@ def download_geosfp_parallel(start_date, end_date, lat_bounds, lon_bounds,
         max_workers: Number of days to download simultaneously (default: 5)
                     Recommended range: 3-10 (too many may cause rate limiting)
         verbose: Whether to print progress messages
+        convert_to_zarr: If True, convert to Zarr format (recommended for global data)
         
     Returns:
         bool: True if all downloads succeeded, False otherwise
@@ -582,7 +638,7 @@ def download_geosfp_parallel(start_date, end_date, lat_bounds, lon_bounds,
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_date = {
             executor.submit(download_geosfp_single_day, date, lat_bounds, lon_bounds, 
-                          output_dir, username, password, progress, verbose): date
+                          output_dir, username, password, progress, convert_to_zarr, verbose): date
             for date in dates
         }
         

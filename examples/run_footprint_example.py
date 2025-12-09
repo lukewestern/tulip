@@ -67,7 +67,8 @@ def main():
         turbulence_scheme='hanna',
         dt=60*5,                   # 5-minute timestep
         met=met_data,
-        met_dir=met_dir
+        met_dir=met_dir,
+        spatial_interp='nearest'   # Options: 'nearest' (fast) or 'bilinear' (more accurate)
     )
 
     # ===== SAVE RESULTS =====
