@@ -3,39 +3,39 @@
 import numpy as np
 
 
-def degrees_to_meters(lons, lats, ref_lat=None, R=6371000):
-    """Convert lat/lon to approximate meters using equirectangular projection
+def degrees_to_metres(lons, lats, ref_lat=None, R=6371000):
+    """Convert lat/lon to approximate metres using equirectangular projection
     
     Args:
         lons, lats: Longitude and latitude arrays (degrees)
         ref_lat: Reference latitude for projection (degrees). If None, uses mean of lats.
-        R: Earth radius in meters (default: 6371000)
+        R: Earth radius in metres (default: 6371000)
     
     Returns:
-        x, y: Position arrays in meters
+        x, y: Position arrays in metres
     """
     if ref_lat is None:
         ref_lat = np.mean(lats)
     
-    # Convert to radians and then to meters using reference latitude
+    # Convert to radians and then to metres using reference latitude
     x = np.deg2rad(lons) * R * np.cos(np.deg2rad(ref_lat))
     y = np.deg2rad(lats) * R
     return x, y
 
 
-def meters_to_degrees(x, y, ref_lat=None, R=6371000):
-    """Convert x,y back to lat/lon using the same reference latitude
+def metres_to_degrees(x, y, ref_lat=None, R=6371000):
+    """Convert x,y to lat/lon using the same reference latitude
     
     Args:
-        x, y: Position arrays in meters
-        ref_lat: Reference latitude for projection (degrees). Must match degrees_to_meters call.
-        R: Earth radius in meters (default: 6371000)
+        x, y: Position arrays in metres
+        ref_lat: Reference latitude for projection (degrees). Must match degrees_to_metres call.
+        R: Earth radius in metres (default: 6371000)
     
     Returns:
         lons, lats: Longitude and latitude arrays (degrees)
     """
     if ref_lat is None:
-        raise ValueError("ref_lat must be specified for meters_to_degrees conversion")
+        raise ValueError("ref_lat must be specified for metres_to_degrees conversion")
     
     # Reverse the conversion using the same reference latitude
     lons = np.rad2deg(x / (R * np.cos(np.deg2rad(ref_lat))))
@@ -45,7 +45,7 @@ def meters_to_degrees(x, y, ref_lat=None, R=6371000):
 
 def create_spatial_lookup_cache(u_field, lat2d, lon2d):
     """
-    Pre-compute spatial lookup structures for even faster interpolation
+    Pre-compute spatial lookup structures for interpolation
     
     Parameters:
     -----------

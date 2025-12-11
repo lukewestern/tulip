@@ -3,7 +3,7 @@
 import numpy as np
 
 
-def calculate_turbulence_at_particles_fast(
+def calculate_turbulence_at_particles(
     x_indices, y_indices, z_particles, p_particles, pblh_at_particles,
     u_3d, v_3d, height_3d, rho_vals,
     T_surface, heatflux_particles, latitude, ustar_at_particles,
@@ -12,7 +12,11 @@ def calculate_turbulence_at_particles_fast(
     norm_depth_m=500.0,
 ):
     """
-    Compute PBL / FT turbulence parameters for particles.
+    Compute boundary layer and free troposphere turbulence parameters for particles.
+    Unless running with fixed values (scheme='default'), which is very much not recommended,
+    this function uses the Hanna (1982) parameterization for particles in theboundary layer 
+    for particles (as given in the FLEXPART v6.2 documentation) and the formulation
+    of Brown (1973) as explained in Mirza et al. (2020) for free troposphere particles.
     
     Returns:
         sigma2_u_particles, sigma2_v_particles, sigma2_w_particles,
@@ -357,7 +361,7 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
     z_arr = np.asarray(z_current)
     if z_arr.size == 1:
         z_arr = np.full(n_particles, float(z_arr))
-    # vertical decay: e-folding in meters
+    # vertical decay: e-folding in metres
     sigma2_meso *= np.exp(-z_arr / float(z_decay_m))
 
     # floor: min sigma (std) -> convert to variance

@@ -8,11 +8,11 @@ __version__ = "0.1.0"
 __author__ = "Luke Western"
 
 from .footprint import run_lpdm_footprint, FootprintGrid, create_footprint_dataset
-from .meteorology import UltraFastMetDataCache
-from .turbulence import calculate_turbulence_at_particles_fast
+from .meteorology import MetDataCache
+from .turbulence import calculate_turbulence_at_particles
 from .utils import (
-    degrees_to_meters, 
-    meters_to_degrees,
+    degrees_to_metres, 
+    metres_to_degrees,
     get_bilinear_indices_and_weights,
     bilinear_interpolate_2d,
     bilinear_interpolate_3d
@@ -28,10 +28,10 @@ __all__ = [
     'run_lpdm_footprint',
     'FootprintGrid', 
     'create_footprint_dataset',
-    'UltraFastMetDataCache',
-    'calculate_turbulence_at_particles_fast',
-    'degrees_to_meters',
-    'meters_to_degrees',
+    'MetDataCache',
+    'calculate_turbulence_at_particles',
+    'degrees_to_metres',
+    'metres_to_degrees',
     'get_bilinear_indices_and_weights',
     'bilinear_interpolate_2d',
     'bilinear_interpolate_3d',
