@@ -5,8 +5,8 @@ import pytest
 from tulip import (
     FootprintGrid,
     create_footprint_dataset,
-    degrees_to_meters,
-    meters_to_degrees,
+    degrees_to_metres,
+    metres_to_degrees,
 )
 
 
@@ -22,8 +22,8 @@ def test_coordinate_conversion():
     lon, lat = 126.3, 33.5
     ref_lat = 33.5
     
-    x, y = degrees_to_meters(lon, lat, ref_lat=ref_lat)
-    lon_back, lat_back = meters_to_degrees(x, y, ref_lat=ref_lat)
+    x, y = degrees_to_metres(lon, lat, ref_lat=ref_lat)
+    lon_back, lat_back = metres_to_degrees(x, y, ref_lat=ref_lat)
     
     # Should be close (within floating point precision)
     assert np.abs(lon - lon_back) < 1e-6
@@ -81,7 +81,7 @@ def test_coordinate_array_handling():
     lats = np.array([30.0, 35.0, 40.0])
     ref_lat = 35.0
     
-    x, y = degrees_to_meters(lons, lats, ref_lat=ref_lat)
+    x, y = degrees_to_metres(lons, lats, ref_lat=ref_lat)
     
     assert x.shape == lons.shape
     assert y.shape == lats.shape

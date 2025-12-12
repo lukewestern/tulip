@@ -303,12 +303,36 @@ def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
                 }[file_type]
                 print(f"  {collection_name}")
             
-            if download_file_with_auth(session, url, output_path):
+            # Try MERRA2_400 first, then MERRA2_401
+            success = False
+            for stream_number in ['400', '401']:
+                # Update filename and URL for this stream
+                alt_filename = filename.replace('400', stream_number)
+                alt_url = f"{base_url}/{yyyy}/{mm}/{alt_filename}"
+                alt_output_path = os.path.join(output_dir, alt_filename)
+                
+                # Check if alternative already exists
+                if stream_number != '400' and os.path.exists(alt_output_path):
+                    if verbose:
+                        print(f"  ⏭️ Found existing {alt_filename}")
+                    success = True
+                    output_path = alt_output_path
+                    break
+                
+                if download_file_with_auth(session, alt_url, alt_output_path):
+                    success = True
+                    output_path = alt_output_path
+                    break
+                elif stream_number == '400' and verbose:
+                    # Only show trying message after first attempt fails
+                    print(f"  🔄 Trying stream 401...")
+            
+            if success:
                 success_count += 1
                 subset_file(output_path, variables_to_download[file_type], lat_bounds, lon_bounds, convert_to_zarr)
             else:
                 if verbose:
-                    print(f"  ❌ Failed to download {filename}")
+                    print(f"  ❌ Failed to download {filename} (tried streams 400 and 401)")
         
         current_date += timedelta(days=1)
     

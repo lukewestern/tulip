@@ -4,12 +4,12 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import os
-from .utils import degrees_to_meters
+from .utils import degrees_to_metres
 
 
 def open_met_file(filepath):
     """
-    Open meteorological file (NetCDF or Zarr) automatically
+    Open meteorological data file (NetCDF or Zarr)
     
     Tries to open as Zarr first (if .zarr file exists), otherwise falls back to NetCDF.
     
@@ -48,19 +48,9 @@ def open_met_file(filepath):
             raise FileNotFoundError(f"Neither {zarr_path} nor {nc4_path} found")
 
 
-class UltraFastMetDataCache:
+class MetDataCache:
     """
-    ULTRA-OPTIMIZED meteorological data cache designed for maximum performance
-    
-    **Key Optimizations:**
-    - Pre-converts all data to NumPy arrays (eliminates xarray overhead)
-    - Uses direct array indexing instead of pandas datetime operations  
-    - Caches interpolation weights and indices between time points
-    - Minimizes memory allocations and object creation
-    - 50-200x faster than original MetDataCache for temporal interpolation
-    
-    **CRITICAL FIX:** Handles GEOS-FP time offset correctly by storing separate
-    time arrays for 3D data (3-hourly) and 2D data (hourly).
+    Meteorological data cache 
     """
     
     def __init__(self, met_dir, wind_fn_prefix, pblh_fn_prefix, 
@@ -72,7 +62,7 @@ class UltraFastMetDataCache:
         self.lon_min, self.lon_max = lon_min, lon_max
         self.R_gas = R_gas
         
-        # Ultra-fast caching structures
+        # Caching structures
         self.data_cache = {}
         self.coordinate_cache = None
         self.current_date = None
@@ -87,7 +77,7 @@ class UltraFastMetDataCache:
             'weight2': None
         }
         
-    def _load_data_for_date_ultra_fast(self, date_str):
+    def _load_data_for_date(self, date_str):
         """Load and pre-process data for maximum speed
         
         Handles both MERRA-2 (single file per day) and GEOS-FP (multiple timestamped files per day)
@@ -160,7 +150,7 @@ class UltraFastMetDataCache:
             lev1d = ds_met['lev'].values.astype(np.float32) * 100  # Convert hPa to Pa
             lon2d, lat2d = np.meshgrid(lon1d, lat1d)
             
-            x, y = degrees_to_meters(lon2d, lat2d)
+            x, y = degrees_to_metres(lon2d, lat2d)
             x1d = x[0, :]
             y1d = y[:, 0]
             
@@ -227,12 +217,9 @@ class UltraFastMetDataCache:
         
         return self.data_cache[date_str]
     
-    def get_interpolated_data_ultra_fast(self, target_time):
+    def get_interpolated_data(self, target_time):
         """
-        ULTRA-FAST temporal interpolation using pre-computed indices and weights
-        
-        **CRITICAL FIX:** Interpolates 3D and 2D data separately on their correct time grids
-        to avoid 6-12 hour time offset in GEOS-FP data.
+        Temporal interpolation using pre-computed indices and weights
         """
         
         # Get date and load data if needed
@@ -240,7 +227,7 @@ class UltraFastMetDataCache:
         date_str = target_dt.strftime('%Y%m%d')
         
         if self.current_date != date_str:
-            self.current_data = self._load_data_for_date_ultra_fast(date_str)
+            self.current_data = self._load_data_for_date(date_str)
             self.current_date = date_str
             self.interp_cache['last_timestamp'] = None
         
@@ -260,7 +247,7 @@ class UltraFastMetDataCache:
             next_dt = target_dt + pd.Timedelta(days=1)
             next_date_str = next_dt.strftime('%Y%m%d')
             try:
-                next_data = self._load_data_for_date_ultra_fast(next_date_str)
+                next_data = self._load_data_for_date(next_date_str)
             except FileNotFoundError as e:
                 print(f"⚠️ Warning: Could not load next day {next_date_str} for cross-day interpolation: {e}")
                 next_data = None
@@ -272,7 +259,7 @@ class UltraFastMetDataCache:
             prev_dt = target_dt - pd.Timedelta(days=1)
             prev_date_str = prev_dt.strftime('%Y%m%d')
             try:
-                prev_data = self._load_data_for_date_ultra_fast(prev_date_str)
+                prev_data = self._load_data_for_date(prev_date_str)
             except FileNotFoundError as e:
                 print(f"⚠️ Warning: Could not load previous day {prev_date_str} for cross-day interpolation: {e}")
                 prev_data = None
@@ -346,7 +333,7 @@ class UltraFastMetDataCache:
             v_interp = data['v_data'][idx1_3d].astype(np.float32)
             omega_interp = data['omega_data'][idx1_3d].astype(np.float32)
             T_interp = data['T_data'][idx1_3d].astype(np.float32)
-            ps_interp = data['ps_data'][idx1_3d].astype(np.float32)
+            # ps_interp = data['ps_data'][idx1_3d].astype(np.float32)
             phis_interp = data['phis_data'][idx1_3d].astype(np.float32)
             H_interp = data['H_data'][idx1_3d].astype(np.float32)
             PL_interp = data['PL_data'][idx1_3d].astype(np.float32)
@@ -356,7 +343,7 @@ class UltraFastMetDataCache:
             v_interp = (w1_3d * data['v_data'][idx1_3d] + w2_3d * next_data['v_data'][idx2_3d]).astype(np.float32)
             omega_interp = (w1_3d * data['omega_data'][idx1_3d] + w2_3d * next_data['omega_data'][idx2_3d]).astype(np.float32)
             T_interp = (w1_3d * data['T_data'][idx1_3d] + w2_3d * next_data['T_data'][idx2_3d]).astype(np.float32)
-            ps_interp = (w1_3d * data['ps_data'][idx1_3d] + w2_3d * next_data['ps_data'][idx2_3d]).astype(np.float32)
+            # ps_interp = (w1_3d * data['ps_data'][idx1_3d] + w2_3d * next_data['ps_data'][idx2_3d]).astype(np.float32)
             phis_interp = (w1_3d * data['phis_data'][idx1_3d] + w2_3d * next_data['phis_data'][idx2_3d]).astype(np.float32)
             H_interp = (w1_3d * data['H_data'][idx1_3d] + w2_3d * next_data['H_data'][idx2_3d]).astype(np.float32)
             PL_interp = (w1_3d * data['PL_data'][idx1_3d] + w2_3d * next_data['PL_data'][idx2_3d]).astype(np.float32)
@@ -366,7 +353,7 @@ class UltraFastMetDataCache:
             v_interp = (w1_3d * prev_data['v_data'][-1] + w2_3d * data['v_data'][idx2_3d]).astype(np.float32)
             omega_interp = (w1_3d * prev_data['omega_data'][-1] + w2_3d * data['omega_data'][idx2_3d]).astype(np.float32)
             T_interp = (w1_3d * prev_data['T_data'][-1] + w2_3d * data['T_data'][idx2_3d]).astype(np.float32)
-            ps_interp = (w1_3d * prev_data['ps_data'][-1] + w2_3d * data['ps_data'][idx2_3d]).astype(np.float32)
+            # ps_interp = (w1_3d * prev_data['ps_data'][-1] + w2_3d * data['ps_data'][idx2_3d]).astype(np.float32)
             phis_interp = (w1_3d * prev_data['phis_data'][-1] + w2_3d * data['phis_data'][idx2_3d]).astype(np.float32)
             H_interp = (w1_3d * prev_data['H_data'][-1] + w2_3d * data['H_data'][idx2_3d]).astype(np.float32)
             PL_interp = (w1_3d * prev_data['PL_data'][-1] + w2_3d * data['PL_data'][idx2_3d]).astype(np.float32)
@@ -376,7 +363,7 @@ class UltraFastMetDataCache:
             v_interp = (w1_3d * data['v_data'][idx1_3d] + w2_3d * data['v_data'][idx2_3d]).astype(np.float32)
             omega_interp = (w1_3d * data['omega_data'][idx1_3d] + w2_3d * data['omega_data'][idx2_3d]).astype(np.float32)
             T_interp = (w1_3d * data['T_data'][idx1_3d] + w2_3d * data['T_data'][idx2_3d]).astype(np.float32)
-            ps_interp = (w1_3d * data['ps_data'][idx1_3d] + w2_3d * data['ps_data'][idx2_3d]).astype(np.float32)
+            # ps_interp = (w1_3d * data['ps_data'][idx1_3d] + w2_3d * data['ps_data'][idx2_3d]).astype(np.float32)
             phis_interp = (w1_3d * data['phis_data'][idx1_3d] + w2_3d * data['phis_data'][idx2_3d]).astype(np.float32)
             H_interp = (w1_3d * data['H_data'][idx1_3d] + w2_3d * data['H_data'][idx2_3d]).astype(np.float32)
             PL_interp = (w1_3d * data['PL_data'][idx1_3d] + w2_3d * data['PL_data'][idx2_3d]).astype(np.float32)
@@ -433,8 +420,8 @@ class UltraFastMetDataCache:
                            coords={'lev': lev1d, 'y': y1d, 'x': x1d})
         PL_3d = xr.DataArray(PL_interp, dims=['lev', 'y', 'x'],
                             coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        ps_2d = xr.DataArray(ps_interp, dims=['y', 'x'],
-                            coords={'y': y1d, 'x': x1d})
+        # ps_2d = xr.DataArray(ps_interp, dims=['y', 'x'],
+        #                     coords={'y': y1d, 'x': x1d})
         pblh_xy = xr.DataArray(pblh_interp, dims=['y', 'x'],
                               coords={'y': y1d, 'x': x1d})
         phis_xy = xr.DataArray(phis_interp, dims=['y', 'x'], 
@@ -451,7 +438,7 @@ class UltraFastMetDataCache:
         height_3d = H_3d - phis_xy / 9.81
         rho_3d = PL_3d / (self.R_gas * T_3d)
 
-        return u_3d, v_3d, omega_3d, T_3d, height_3d, PL_3d, rho_3d, ps_2d, pblh_xy, ustar_xy, Ts_xy, heatflux_xy, sourfaceroughness_xy, x1d, y1d, lev1d
+        return u_3d, v_3d, omega_3d, T_3d, height_3d, PL_3d, rho_3d, pblh_xy, ustar_xy, Ts_xy, heatflux_xy, sourfaceroughness_xy
     
     def clear_cache(self):
         """Clear all caches"""
@@ -459,4 +446,4 @@ class UltraFastMetDataCache:
         self.current_data = None
         self.current_date = None
         self.interp_cache['last_timestamp'] = None
-        print("Ultra-fast meteorological data cache cleared")
+        print("Meteorological data cache cleared")

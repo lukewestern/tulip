@@ -503,7 +503,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Add mesoscale turbulence term, given the coarse resolution  
         # Note: should probably refine the "turbmeso" parameter.
         sigma2_meso = calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
-                                   u_3d, v_3d, lev_indices, turbmeso=0.125, z_decay_m=4000)
+                                   u_3d, v_3d, lev_indices, turbmeso=0.25, z_decay_m=4000)
          
         # Generate additional random perturbations
         # Initialize mesoscale velocities if first timestep
