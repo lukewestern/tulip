@@ -280,9 +280,8 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Calculate current time (backward from start_time)
         current_time = start_time - np.timedelta64(int(t * dt), 's')
         
-        if t == 0:
-            # Convert particle positions to lat/lon for data lookup
-            current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
+        # Convert particle positions to lat/lon for data lookup
+        current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
         
         # Interpolate meteorological data linearly in time between met files
         u_3d, v_3d, omega_3d, T_3d, height_3d, PL_3d, rho_3d, pblh_xy, ustar_xy, \
