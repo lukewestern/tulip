@@ -12,6 +12,7 @@ from .turbulence import (
 )
 from .transport import (
     pbl_boundary_interaction,
+    pbl_boundary_interaction_sigma_w_critical,
     vertical_boundary_reflection
 )
 from .utils import (
@@ -140,7 +141,8 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                       turbulence_scheme='hanna',
                       met='merra2',
                       dt=300,
-                      spatial_interp='nearest'):
+                      spatial_interp='nearest',
+                      fp_layer_height=100.0):
     """
     Calculate atmospheric footprint using backward LPDM
     
@@ -165,6 +167,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         spatial_interp: Spatial interpolation method ('nearest' or 'bilinear')
                        - 'nearest': Nearest-neighbor (fast, good for qualitative analysis)
                        - 'bilinear': Bilinear interpolation (slower, more accurate)
+        fp_layer_height: Height in meters for footprint calculation (default: 100 m)        
     
     Returns:
         FootprintGrid object with accumulated footprint in (mol/mol)/(mol/m2/s)
@@ -251,8 +254,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
     # =======   (will be overridden if using Hanna scheme)   =======
     sigma2_u = 30.0
     sigma2_v = 30.0
-    tau_L_u = 300.0
-    tau_L_v = 300.0
+    
     # Mesoscale turbulence 
     met_interval_s = 3*3600
     tau_meso = 0.5 * met_interval_s  # 1.5h if met interval is 3h
@@ -381,8 +383,15 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             lev_indices = np.argmin(height_diffs, axis=0)
             
             # Calculate layer-averaged density (use center point for simplicity)
-            rho_particle_layer = np.array([rho_vals[lev:, y_indices_center[i], x_indices_center[i]].mean() 
-                                           for i, lev in enumerate(lev_indices)])
+            # Vectorized: mean from lev_indices[i] to end for each particle
+            rho_cumsum = np.cumsum(rho_vals, axis=0)
+            sum_from_lev = rho_cumsum[-1, y_indices_center, x_indices_center] - np.where(
+                lev_indices > 0,
+                rho_cumsum[lev_indices - 1, y_indices_center, x_indices_center],
+                0
+            )
+            count_from_lev = rho_vals.shape[0] - lev_indices
+            rho_particle_layer = sum_from_lev / np.maximum(count_from_lev, 1)
             
             # Use center indices for turbulence calculations that need x,y indices
             y_indices = y_indices_center
@@ -438,9 +447,16 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             omega_result = omega_vals[lev_indices, y_indices, x_indices]
             T_result = T_vals[lev_indices, y_indices, x_indices]
             
-            # Calculate layer-averaged density
-            rho_particle_layer = np.array([rho_vals[lev:, y_indices[i], x_indices[i]].mean() 
-                                           for i, lev in enumerate(lev_indices)])
+            # Calculate layer-averaged density (vectorized)
+            # Vectorized: mean from lev_indices[i] to end for each particle
+            rho_cumsum = np.cumsum(rho_vals, axis=0)
+            sum_from_lev = rho_cumsum[-1, y_indices, x_indices] - np.where(
+                lev_indices > 0,
+                rho_cumsum[lev_indices - 1, y_indices, x_indices],
+                0
+            )
+            count_from_lev = rho_vals.shape[0] - lev_indices
+            rho_particle_layer = sum_from_lev / np.maximum(count_from_lev, 1)
         
         # Convert omega to w (Pa/s to m/s)
         w_wind = -omega_result * (R_gas * T_result) / (g * p_particles)
@@ -502,7 +518,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Add mesoscale turbulence term, given the coarse resolution  
         # Note: should probably refine the "turbmeso" parameter.
         sigma2_meso = calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
-                                   u_3d, v_3d, lev_indices, turbmeso=0.25, z_decay_m=4000)
+                                   u_3d, v_3d, lev_indices, turbmeso=0.125, z_decay_m=4000)
          
         # Generate additional random perturbations
         # Initialize mesoscale velocities if first timestep
@@ -532,9 +548,12 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         v_turb_current += v_meso_current
         w_turb_current += w_meso_current
         
-        # Apply PBL boundary interaction
-        w_turb_current, _ = pbl_boundary_interaction(z_current, w_turb_current, 
-                                                     pblh_at_particles, dt, entrain_rate=0.2)
+        # Apply PBL boundary interaction using Thomson et al. (1997) critical velocity approach
+        # Extract sigma_w at particle locations for flux conservation calculation
+        w_turb_current, _ = pbl_boundary_interaction_sigma_w_critical(
+            z_current, w_turb_current, pblh_at_particles,
+            np.sqrt(sigma2_w_current), dt
+        )
 
         # Total velocities
         u_total = u_wind + u_turb_current
@@ -553,32 +572,50 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Convert current positions to lat/lon
         current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
         
-        # PBLH at current particle locations 
-        pblh_current = pblh_xy.values[y_indices, x_indices]
+        # # PBLH at current particle locations 
+        # pblh_current = pblh_xy.values[y_indices, x_indices]
         
-        # Footprint calculation considers all particles in boundary layer
-        in_boundary_layer = z_current <= pblh_current
+        # # Footprint calculation considers all particles in boundary layer
+        # in_boundary_layer = z_current <= pblh_current
         
-        if np.any(in_boundary_layer):
-            # Extract particles within boundary layer
-            bl_lats = current_lats[in_boundary_layer]
-            bl_lons = current_lons[in_boundary_layer]
-            bl_pblh = pblh_current[in_boundary_layer]
-            # Minimum 200m for footprint calculation
-            # Met data sometimes has very shallow PBLs over mountainous regions -- crude but quick fix
-            bl_pblh = np.maximum(bl_pblh, 200.0)  
+        # if np.any(in_boundary_layer):
+        #     # Extract particles within boundary layer
+        #     bl_lats = current_lats[in_boundary_layer]
+        #     bl_lons = current_lons[in_boundary_layer]
+        #     bl_pblh = pblh_current[in_boundary_layer]
+        #     # # Minimum 200m for footprint calculation
+        #     # # Met data sometimes has very shallow PBLs over mountainous regions -- crude but quick fix
+        #     # bl_pblh = np.maximum(bl_pblh, 50.0)  
             
-            # Use STILT-like approach (Lin et al, 2003)
-            rho_air = rho_particle_layer[in_boundary_layer]
-            weights = (mmair / (bl_pblh * rho_air)) * (dt / n_particles)
+        #     # Use STILT-like approach (Lin et al, 2003)
+        #     rho_air = rho_particle_layer[in_boundary_layer]
+        #     weights = (mmair / (bl_pblh * rho_air)) * (dt / n_particles)
+        #     if not isinstance(weights, np.ndarray):
+        #         bl_lats = np.array([bl_lats])
+        #         bl_lons = np.array([bl_lons])
+        #         weights = np.array([weights])
+
+            # # Add to footprint grid (only boundary layer particles with height weighting)
+            # footprint_grid.add_particles(bl_lats, bl_lons, weights)
+        
+        # Footprint calculation considers particles within a specified layer height (e.g., 100 m)
+        in_fp_layer = z_current <= fp_layer_height
+        if np.any(in_fp_layer):
+            # Extract particles within boundary layer
+            fp_lats = current_lats[in_fp_layer]
+            fp_lons = current_lons[in_fp_layer]
+            
+            # Use STILT-like approach (Lin et al, 2003) but for fixed height
+            rho_air = rho_particle_layer[in_fp_layer]
+            weights = (mmair / (fp_layer_height * rho_air)) * (dt / n_particles)
             if not isinstance(weights, np.ndarray):
-                bl_lats = np.array([bl_lats])
-                bl_lons = np.array([bl_lons])
+                fp_lats = np.array([fp_lats])
+                fp_lons = np.array([fp_lons])
                 weights = np.array([weights])
 
             # Add to footprint grid (only boundary layer particles with height weighting)
-            footprint_grid.add_particles(bl_lats, bl_lons, weights)
-        
+            footprint_grid.add_particles(fp_lats, fp_lons, weights)
+
 
         # If any particles have escaped above ztop, or lat/lon bounds, remove them 
         mask_top_bound = z_current <= ztop

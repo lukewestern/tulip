@@ -80,8 +80,8 @@ def main():
     ds.to_netcdf(output_file)
     
     print()
-    print(f"💾 Results saved to: {output_file}")
-    print("✅ Done!")
+    print(f"Results saved to: {output_file}")
+    print("Done!")
 
 
 if __name__ == "__main__":
