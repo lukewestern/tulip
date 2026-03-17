@@ -11,7 +11,6 @@ from .turbulence import (
     calculate_drift_correction_hanna
 )
 from .transport import (
-    pbl_boundary_interaction,
     pbl_boundary_interaction_sigma_w_critical,
     vertical_boundary_reflection
 )
