@@ -300,11 +300,11 @@ def calculate_turbulence_at_particles(
 
 def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
                                    u_3d, v_3d, lev_indices,
-                                   turbmeso=0.5, window_size=3,
-                                   z_decay_m=1200.0,
-                                   min_sigma_m=0.1):
+                                   turbmeso=0.16, window_size=3,
+                                   z_decay_m=None,
+                                   min_sigma_m=0.0):
     """
-    Return mesoscale variance per particle (sigma^2, m^2/s^2).
+    Return mesoscale horizontal variance per particle (sigma^2, m^2/s^2).
     
     Args:
         x_indices, y_indices: nearest grid integer indices per particle (0-based)
@@ -313,8 +313,8 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
         lev_indices: integer level index per particle (same indexing as u_3d.values)
         turbmeso: fraction scaling (0..1)
         window_size: odd integer
-        z_decay_m: vertical e-folding length (m) for mesoscale variance
-        min_sigma_m: minimum sigma (m/s)
+        z_decay_m: optional vertical e-folding length (m). If None, no vertical decay.
+        min_sigma_m: optional minimum sigma (m/s). If <=0, no floor.
         
     Returns:
         sigma2_meso: (n_particles,) variance in m^2/s^2
@@ -326,12 +326,15 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
     # Ensure arrays
     x_idx = np.asarray(x_indices, dtype=int)
     y_idx = np.asarray(y_indices, dtype=int)
-    lev_idx_unique = np.unique(lev_indices)
+    lev_idx = np.asarray(lev_indices, dtype=int)
+    if lev_idx.size != n_particles:
+        raise ValueError("lev_indices must have same length as x_indices/y_indices")
+    lev_idx_unique = np.unique(lev_idx)
 
     def box_mean(arr, k):
         pad = k // 2
         arr_p = np.pad(arr, ((pad, pad), (pad, pad)), mode='edge')
-        cs = arr_p.cumsum(axis=0).cumsum(axis=1)
+        cs = np.pad(arr_p, ((1, 0), (1, 0)), mode='constant').cumsum(axis=0).cumsum(axis=1)
         S = cs[k:, k:] - cs[:-k, k:] - cs[k:, :-k] + cs[:-k, :-k]
         return S / (k*k)
 
@@ -347,7 +350,7 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
         # ensure non-negative
         sigma_h2 = np.maximum(u_var + v_var, 0.0)
 
-        mask = (lev_indices == lev)
+        mask = (lev_idx == lev)
         if not np.any(mask):
             continue
 
@@ -355,18 +358,24 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
         xs = np.clip(x_idx[mask], 0, sigma_h2.shape[1]-1)
         sigma2_meso[mask] = sigma_h2[ys, xs]
 
-    # Apply tuning scale (turbmeso) and vertical decay (use length scale, not time)
+    # Apply tuning scale.
     sigma2_meso *= (turbmeso**2)
-    # z_current may be scalar or array
-    z_arr = np.asarray(z_current)
-    if z_arr.size == 1:
-        z_arr = np.full(n_particles, float(z_arr))
-    # vertical decay: e-folding in metres
-    sigma2_meso *= np.exp(-z_arr / float(z_decay_m))
 
-    # floor: min sigma (std) -> convert to variance
-    min_var = (float(min_sigma_m))**2
-    sigma2_meso = np.maximum(sigma2_meso, min_var)
+    # Optional vertical decay
+    if z_decay_m is not None:
+        if float(z_decay_m) <= 0.0:
+            raise ValueError("z_decay_m must be > 0 when provided")
+        z_arr = np.asarray(z_current)
+        if z_arr.size == 1:
+            z_arr = np.full(n_particles, float(z_arr))
+        elif z_arr.size != n_particles:
+            raise ValueError("z_current must be scalar or length n_particles")
+        sigma2_meso *= np.exp(-z_arr / float(z_decay_m))
+
+    # Optional floor: min sigma (std) -> convert to variance
+    if float(min_sigma_m) > 0.0:
+        min_var = (float(min_sigma_m))**2
+        sigma2_meso = np.maximum(sigma2_meso, min_var)
 
     return sigma2_meso  # units: m^2/s^2 ; sampling uses sqrt(sigma2_meso)
 

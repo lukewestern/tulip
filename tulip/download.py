@@ -214,6 +214,26 @@ def subset_file(filepath, variables, lat_bounds, lon_bounds, convert_to_zarr=Fal
         print(f"    ⚠️ Subsetting failed: {e}")
 
 
+def output_exists_in_any_format(netcdf_path):
+    """
+    Check whether output already exists as NetCDF or Zarr.
+
+    Args:
+        netcdf_path: Expected .nc4 file path
+
+    Returns:
+        tuple: (exists: bool, format_name: str or None, existing_path: str or None)
+    """
+    if os.path.exists(netcdf_path):
+        return True, 'NetCDF', netcdf_path
+
+    zarr_path = netcdf_path.replace('.nc4', '.zarr')
+    if os.path.exists(zarr_path):
+        return True, 'Zarr', zarr_path
+
+    return False, None, None
+
+
 # ============================================================================
 # MERRA-2 Downloader
 # ============================================================================
@@ -290,9 +310,10 @@ def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
             url = f"{base_url}/{yyyy}/{mm}/{filename}"
             output_path = os.path.join(output_dir, filename)
 
-            if os.path.exists(output_path):
+            exists, fmt, _ = output_exists_in_any_format(output_path)
+            if exists:
                 if verbose:
-                    print(f"  ⏭️ Skipping {file_type} (exists)")
+                    print(f"  ⏭️ Skipping {file_type} ({fmt} exists)")
                 continue
                 
             total_count += 1
@@ -312,7 +333,8 @@ def download_merra2(start_date, end_date, lat_bounds, lon_bounds, output_dir, ve
                 alt_output_path = os.path.join(output_dir, alt_filename)
                 
                 # Check if alternative already exists
-                if stream_number != '400' and os.path.exists(alt_output_path):
+                alt_exists, _, _ = output_exists_in_any_format(alt_output_path)
+                if stream_number != '400' and alt_exists:
                     if verbose:
                         print(f"  ⏭️ Found existing {alt_filename}")
                     success = True
@@ -422,9 +444,10 @@ def resolve_and_download(session, product_key, date_obj, hour, output_dir,
     urls, filename = build_geosfp_urls(product_key, date_obj, hour)
     output_path = os.path.join(output_dir, filename)
     
-    if os.path.exists(output_path):
+    exists, fmt, _ = output_exists_in_any_format(output_path)
+    if exists:
         if verbose:
-            print(f"  ⏭️ Skipping {hour} (exists)")
+            print(f"  ⏭️ Skipping {hour} ({fmt} exists)")
         return True
 
     # Try candidates in order

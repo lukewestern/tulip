@@ -37,12 +37,21 @@ def convert_single_file(nc_file, output_dir, chunks, verbose=True):
         zarr_name = nc_path.stem + '.zarr'
         zarr_path = Path(output_dir) / zarr_name
         
+        # Skip if already converted
+        if zarr_path.exists():
+            if verbose:
+                print(f"  ⊘ {nc_path.name} already converted, skipping")
+            return True
+        
         if verbose:
             print(f"  📦 Converting {nc_path.name}...")
         
         # Open NetCDF and rechunk
         ds = xr.open_dataset(nc_file)
-        ds_rechunked = ds.chunk(chunks)
+        
+        # Filter chunks to only include dimensions that exist in this dataset
+        valid_chunks = {k: v for k, v in chunks.items() if k in ds.dims}
+        ds_rechunked = ds.chunk(valid_chunks)
         
         # Create compression encoding for all variables
         # Use Zarr v3 codecs API
@@ -51,7 +60,7 @@ def convert_single_file(nc_file, output_dir, chunks, verbose=True):
         
         encoding = {}
         for var in ds.data_vars:
-            encoding[var] = {'compressor': compressor}
+            encoding[var] = {'compressors': [compressor]}
         
         # Write to Zarr with compression
         ds_rechunked.to_zarr(zarr_path, mode='w', consolidated=True, encoding=encoding)
@@ -101,6 +110,12 @@ def consolidate_geosfp_daily(nc_files, output_dir, chunks, verbose=True):
         
         zarr_path = Path(output_dir) / zarr_name
         
+        # Skip if already converted
+        if zarr_path.exists():
+            if verbose:
+                print(f"  ⊘ {date_str} ({ftype}) already converted, skipping")
+            return True
+        
         if verbose:
             print(f"  📦 Consolidating {len(nc_files)} files for {date_str}...")
         
@@ -115,10 +130,12 @@ def consolidate_geosfp_daily(nc_files, output_dir, chunks, verbose=True):
         
         encoding = {}
         for var in ds_concat.data_vars:
-            encoding[var] = {'compressor': compressor}
+            encoding[var] = {'compressors': [compressor]}
         
         # Rechunk and save with compression
-        ds_rechunked = ds_concat.chunk(chunks)
+        # Filter chunks to only include dimensions that exist in this dataset
+        valid_chunks = {k: v for k, v in chunks.items() if k in ds_concat.dims}
+        ds_rechunked = ds_concat.chunk(valid_chunks)
         ds_rechunked.to_zarr(zarr_path, mode='w', consolidated=True, encoding=encoding)
         
         # Calculate sizes

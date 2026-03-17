@@ -187,6 +187,10 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
     # Handle time specification - require explicit parameters
     if start_time is None:
         raise ValueError("start_time must be specified (e.g., '2020-01-15T00:00')")
+    if duration_hours is None:
+        raise ValueError("duration_hours must be specified")
+    if duration_hours <= 0:
+        raise ValueError("duration_hours must be > 0")
     # Convert start_time to datetime64
     start_time = np.datetime64(start_time)
     # Determine end_time
@@ -255,9 +259,9 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
     sigma2_u = 30.0
     sigma2_v = 30.0
     
-    # Mesoscale turbulence 
+    # Mesoscale turbulence: default fallback before first met data load
     met_interval_s = 3*3600
-    tau_meso = 0.5 * met_interval_s  # 1.5h if met interval is 3h
+    tau_meso = 0.5 * met_interval_s
     
     # ===== PARTICLE INITIALIZATION =====
     # Initialize particles at receptor location
@@ -289,6 +293,13 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         u_3d, v_3d, omega_3d, T_3d, height_3d, PL_3d, rho_3d, pblh_xy, ustar_xy, \
             Ts_xy, heatflux_xy, sourfaceroughness_xy = \
             met_cache.get_interpolated_data(current_time)
+
+        if t == 0:
+            times_3d_ns = met_cache.current_data.get('times_3d_ns', None)
+            if times_3d_ns is not None and len(times_3d_ns) > 1:
+                met_interval_s = float(np.median(np.diff(times_3d_ns))) / 1e9
+                if met_interval_s > 0:
+                    tau_meso = 0.5 * met_interval_s
         
         # Create spatial cache for interpolation
         lat2d = met_cache.coordinate_cache['lat2d']
@@ -335,33 +346,37 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                 lon_weight * lat_weight                # Corner 11
             ], axis=1)  # (n_particles, 4)
             
-            # Initialize arrays for vertically interpolated values
+            # Optimization: Batch all 4 corners into single interpolation calls
+            # Instead of calling interpolate_vertical_log_linear 4 times per field,
+            # flatten all corner indices and z_particles, call once, then reshape
             n_particles_domain = len(z_current)
-            u_vals_interp = np.zeros(n_particles_domain)
-            v_vals_interp = np.zeros(n_particles_domain)
-            omega_result = np.zeros(n_particles_domain)
-            T_result = np.zeros(n_particles_domain)
-            p_particles = np.zeros(n_particles_domain)
+            n_corners = 4
             
-            # For each of the 4 corners, do vertical interpolation then blend
-            for corner in range(4):
-                y_idx = y_corners[:, corner]
-                x_idx = x_corners[:, corner]
-                weight = h_weights[:, corner]
-                
-                # Vertical log-linear interpolation at this corner
-                u_interp_corner, _ = interpolate_vertical_log_linear(u_vals, height_vals, z_current, x_idx, y_idx)
-                v_interp_corner, _ = interpolate_vertical_log_linear(v_vals, height_vals, z_current, x_idx, y_idx)
-                omega_interp_corner, _ = interpolate_vertical_log_linear(omega_vals, height_vals, z_current, x_idx, y_idx)
-                T_interp_corner, _ = interpolate_vertical_log_linear(T_vals, height_vals, z_current, x_idx, y_idx)
-                p_interp_corner, lev_idx = interpolate_vertical_log_linear(press_vals, height_vals, z_current, x_idx, y_idx)
-                
-                # Blend with horizontal weight
-                u_vals_interp += weight * u_interp_corner
-                v_vals_interp += weight * v_interp_corner
-                omega_result += weight * omega_interp_corner
-                T_result += weight * T_interp_corner
-                p_particles += weight * p_interp_corner
+            # Flatten corner indices: shape (4*n_particles,)
+            x_corners_flat = x_corners.T.ravel()  # (4, n) -> flat (4*n,)
+            y_corners_flat = y_corners.T.ravel()
+            z_corners_flat = np.tile(z_current, n_corners)  # Repeat z for each corner
+            
+            # Single interpolation call per field (4x fewer function calls!)
+            u_corners_flat, _ = interpolate_vertical_log_linear(u_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
+            v_corners_flat, _ = interpolate_vertical_log_linear(v_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
+            omega_corners_flat, _ = interpolate_vertical_log_linear(omega_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
+            T_corners_flat, _ = interpolate_vertical_log_linear(T_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
+            p_corners_flat, _ = interpolate_vertical_log_linear(press_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
+            
+            # Reshape back to (n_particles, n_corners)
+            u_corners = u_corners_flat.reshape((n_particles_domain, n_corners))
+            v_corners = v_corners_flat.reshape((n_particles_domain, n_corners))
+            omega_corners = omega_corners_flat.reshape((n_particles_domain, n_corners))
+            T_corners = T_corners_flat.reshape((n_particles_domain, n_corners))
+            p_corners = p_corners_flat.reshape((n_particles_domain, n_corners))
+            
+            # Apply horizontal bilinear weights: (n_particles, 4) * (n_particles, 4) -> (n_particles,)
+            u_vals_interp = np.sum(u_corners * h_weights, axis=1)
+            v_vals_interp = np.sum(v_corners * h_weights, axis=1)
+            omega_result = np.sum(omega_corners * h_weights, axis=1)
+            T_result = np.sum(T_corners * h_weights, axis=1)
+            p_particles = np.sum(p_corners * h_weights, axis=1)
             
             # For 2D surface fields, use standard bilinear (no vertical dimension)
             ustar_particles = bilinear_interpolate_2d(
@@ -381,17 +396,6 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             height_agl_profiles = height_vals[:, y_indices_center, x_indices_center]
             height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
             lev_indices = np.argmin(height_diffs, axis=0)
-            
-            # Calculate layer-averaged density (use center point for simplicity)
-            # Vectorized: mean from lev_indices[i] to end for each particle
-            rho_cumsum = np.cumsum(rho_vals, axis=0)
-            sum_from_lev = rho_cumsum[-1, y_indices_center, x_indices_center] - np.where(
-                lev_indices > 0,
-                rho_cumsum[lev_indices - 1, y_indices_center, x_indices_center],
-                0
-            )
-            count_from_lev = rho_vals.shape[0] - lev_indices
-            rho_particle_layer = sum_from_lev / np.maximum(count_from_lev, 1)
             
             # Use center indices for turbulence calculations that need x,y indices
             y_indices = y_indices_center
@@ -447,17 +451,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             omega_result = omega_vals[lev_indices, y_indices, x_indices]
             T_result = T_vals[lev_indices, y_indices, x_indices]
             
-            # Calculate layer-averaged density (vectorized)
-            # Vectorized: mean from lev_indices[i] to end for each particle
-            rho_cumsum = np.cumsum(rho_vals, axis=0)
-            sum_from_lev = rho_cumsum[-1, y_indices, x_indices] - np.where(
-                lev_indices > 0,
-                rho_cumsum[lev_indices - 1, y_indices, x_indices],
-                0
-            )
-            count_from_lev = rho_vals.shape[0] - lev_indices
-            rho_particle_layer = sum_from_lev / np.maximum(count_from_lev, 1)
-        
+
         # Convert omega to w (Pa/s to m/s)
         w_wind = -omega_result * (R_gas * T_result) / (g * p_particles)
         w_wind = np.clip(w_wind, -1, 1) # Surface winds can sometimes blow up with Omega conversion
@@ -472,7 +466,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                     calculate_turbulence_at_particles(x_indices, y_indices, z_current, p_particles, pblh_at_particles, 
                                         u_3d, v_3d, height_3d, rho_vals,
                                         T_surface, heatflux_particles, current_lats, ustar_particles, surface_roughness_particles,
-                                        scheme='hanna')
+                                        scheme=turbulence_scheme)
 
         # Enforce minimum tau for numerical stability (tau >= dt/2) 
         min_tau_allowed = dt / 2.0
@@ -518,7 +512,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Add mesoscale turbulence term, given the coarse resolution  
         # Note: should probably refine the "turbmeso" parameter.
         sigma2_meso = calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
-                                   u_3d, v_3d, lev_indices, turbmeso=0.125, z_decay_m=4000)
+                                   u_3d, v_3d, lev_indices, turbmeso=0.25)
          
         # Generate additional random perturbations
         # Initialize mesoscale velocities if first timestep
@@ -549,7 +543,6 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         w_turb_current += w_meso_current
         
         # Apply PBL boundary interaction using Thomson et al. (1997) critical velocity approach
-        # Extract sigma_w at particle locations for flux conservation calculation
         w_turb_current, _ = pbl_boundary_interaction_sigma_w_critical(
             z_current, w_turb_current, pblh_at_particles,
             np.sqrt(sigma2_w_current), dt
@@ -604,9 +597,56 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             # Extract particles within boundary layer
             fp_lats = current_lats[in_fp_layer]
             fp_lons = current_lons[in_fp_layer]
+
+            # Recompute density at current particle locations for consistent weighting
+            # Fast path for nearest interpolation: direct index mapping on regular grid
+            if spatial_interp == 'nearest' and spatial_cache['nlat'] > 1 and spatial_cache['nlon'] > 1:
+                lat0 = spatial_cache['lat_coords'][0]
+                lon0 = spatial_cache['lon_coords'][0]
+                dlat = spatial_cache['lat_coords'][1] - spatial_cache['lat_coords'][0]
+                dlon = spatial_cache['lon_coords'][1] - spatial_cache['lon_coords'][0]
+                fp_y_indices = np.rint((fp_lats - lat0) / dlat).astype(np.int32)
+                fp_x_indices = np.rint((fp_lons - lon0) / dlon).astype(np.int32)
+                fp_y_indices = np.clip(fp_y_indices, 0, spatial_cache['nlat'] - 1)
+                fp_x_indices = np.clip(fp_x_indices, 0, spatial_cache['nlon'] - 1)
+            else:
+                fp_lat_indices_raw = np.searchsorted(spatial_cache['lat_coords'], fp_lats)
+                fp_lon_indices_raw = np.searchsorted(spatial_cache['lon_coords'], fp_lons)
+
+                fp_lat_indices = fp_lat_indices_raw.copy()
+                valid_fp_lat = (fp_lat_indices_raw > 0) & (fp_lat_indices_raw < spatial_cache['nlat'])
+                if np.any(valid_fp_lat):
+                    fp_dist_below = np.abs(fp_lats[valid_fp_lat] - spatial_cache['lat_coords'][fp_lat_indices_raw[valid_fp_lat]-1])
+                    fp_dist_above = np.abs(fp_lats[valid_fp_lat] - spatial_cache['lat_coords'][fp_lat_indices_raw[valid_fp_lat]])
+                    fp_closer_below = fp_dist_below < fp_dist_above
+                    fp_lat_indices[valid_fp_lat] = np.where(fp_closer_below, fp_lat_indices_raw[valid_fp_lat]-1, fp_lat_indices_raw[valid_fp_lat])
+
+                fp_lon_indices = fp_lon_indices_raw.copy()
+                valid_fp_lon = (fp_lon_indices_raw > 0) & (fp_lon_indices_raw < spatial_cache['nlon'])
+                if np.any(valid_fp_lon):
+                    fp_dist_below = np.abs(fp_lons[valid_fp_lon] - spatial_cache['lon_coords'][fp_lon_indices_raw[valid_fp_lon]-1])
+                    fp_dist_above = np.abs(fp_lons[valid_fp_lon] - spatial_cache['lon_coords'][fp_lon_indices_raw[valid_fp_lon]])
+                    fp_closer_below = fp_dist_below < fp_dist_above
+                    fp_lon_indices[valid_fp_lon] = np.where(fp_closer_below, fp_lon_indices_raw[valid_fp_lon]-1, fp_lon_indices_raw[valid_fp_lon])
+
+                fp_y_indices = np.clip(fp_lat_indices, 0, spatial_cache['nlat'] - 1)
+                fp_x_indices = np.clip(fp_lon_indices, 0, spatial_cache['nlon'] - 1)
+
+            fp_z = z_current[in_fp_layer]
+            fp_height_profiles = height_vals[:, fp_y_indices, fp_x_indices]
+            fp_height_diffs = np.abs(fp_height_profiles - fp_z[np.newaxis, :])
+            fp_lev_indices = np.argmin(fp_height_diffs, axis=0)
+
+            rho_cumsum = np.cumsum(rho_vals, axis=0)
+            fp_sum_from_lev = rho_cumsum[-1, fp_y_indices, fp_x_indices] - np.where(
+                fp_lev_indices > 0,
+                rho_cumsum[fp_lev_indices - 1, fp_y_indices, fp_x_indices],
+                0
+            )
+            fp_count_from_lev = rho_vals.shape[0] - fp_lev_indices
+            rho_air = fp_sum_from_lev / np.maximum(fp_count_from_lev, 1)
             
             # Use STILT-like approach (Lin et al, 2003) but for fixed height
-            rho_air = rho_particle_layer[in_fp_layer]
             weights = (mmair / (fp_layer_height * rho_air)) * (dt / n_particles)
             if not isinstance(weights, np.ndarray):
                 fp_lats = np.array([fp_lats])
