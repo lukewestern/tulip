@@ -1,7 +1,6 @@
 """Footprint calculation and grid management for atmospheric transport."""
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 
 from .meteorology import MetDataCache
@@ -321,9 +320,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         if spatial_interp == 'bilinear':
             # ===== BILINEAR INTERPOLATION WITH VERTICAL LOG-LINEAR =====
             # Get indices and weights for bilinear interpolation
-            # First interpolate vertically (log linearly - "pressure space"), then horizontally
-            from .utils import get_bilinear_indices_and_weights, bilinear_interpolate_2d, interpolate_vertical_log_linear
-            
+            # First interpolate vertically (log linearly - "pressure space"), then horizontally            
             lat_idx0, lat_idx1, lat_weight = get_bilinear_indices_and_weights(
                 current_lats, spatial_cache['lat_coords'],
                 spatial_cache['lat_min'], spatial_cache['lat_max'], spatial_cache['nlat'])
@@ -563,33 +560,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # ===== Footprint calculation =====
         # Convert current positions to lat/lon
         current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
-        
-        # # PBLH at current particle locations 
-        # pblh_current = pblh_xy.values[y_indices, x_indices]
-        
-        # # Footprint calculation considers all particles in boundary layer
-        # in_boundary_layer = z_current <= pblh_current
-        
-        # if np.any(in_boundary_layer):
-        #     # Extract particles within boundary layer
-        #     bl_lats = current_lats[in_boundary_layer]
-        #     bl_lons = current_lons[in_boundary_layer]
-        #     bl_pblh = pblh_current[in_boundary_layer]
-        #     # # Minimum 200m for footprint calculation
-        #     # # Met data sometimes has very shallow PBLs over mountainous regions -- crude but quick fix
-        #     # bl_pblh = np.maximum(bl_pblh, 50.0)  
-            
-        #     # Use STILT-like approach (Lin et al, 2003)
-        #     rho_air = rho_particle_layer[in_boundary_layer]
-        #     weights = (mmair / (bl_pblh * rho_air)) * (dt / n_particles)
-        #     if not isinstance(weights, np.ndarray):
-        #         bl_lats = np.array([bl_lats])
-        #         bl_lons = np.array([bl_lons])
-        #         weights = np.array([weights])
-
-            # # Add to footprint grid (only boundary layer particles with height weighting)
-            # footprint_grid.add_particles(bl_lats, bl_lons, weights)
-        
+                
         # Footprint calculation considers particles within a specified layer height (e.g., 100 m)
         in_fp_layer = z_current <= fp_layer_height
         if np.any(in_fp_layer):
