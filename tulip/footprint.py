@@ -290,7 +290,12 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
 
     # Spatial lookup cache is static for a fixed met domain/grid; build once after first load
     spatial_cache = None
-    
+
+    # Mesoscale velocity components: initialised to zero before the loop
+    u_meso_current = np.zeros(n_particles)
+    v_meso_current = np.zeros(n_particles)
+    w_meso_current = np.zeros(n_particles)
+
     # ===== BACKWARD TRANSPORT LOOP =====
     for t in range(n_timesteps_back):
 
@@ -537,13 +542,6 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             u_3d, v_3d, lev_indices, turbmeso=0.25
         )
          
-        # Generate additional random perturbations
-        # Initialize mesoscale component velocities if first timestep
-        if t == 0:
-            u_meso_current = np.zeros(n_particles_domain)
-            v_meso_current = np.zeros(n_particles_domain)
-            w_meso_current = np.zeros(n_particles_domain)
-
         # Mesoscale turbulence (component-wise, FLEXPART-style)
         decay_meso = np.exp(-dt_step / tau_meso)
         noise_amp_meso_u = np.sqrt(sigma2_u_meso * (1 - decay_meso**2))
@@ -580,7 +578,9 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         y_current = y_current + v_total * dt_step
         z_current = z_current + w_total * dt_step
         
-        # Reflect particles at surface boundaries (currently they disappear at the top)
+            # Reflect particles at the surface; top boundary is deliberately absorbing —
+            # particles exceeding ztop are removed below, since stratospheric transport
+            # operates on different timescales and is not represented by the met data.
         z_current, w_turb_current = vertical_boundary_reflection(z_current, w_turb_current, ztop)
         
         # ===== Footprint calculation =====
@@ -633,21 +633,11 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             fp_height_diffs = np.abs(fp_height_profiles - fp_z[np.newaxis, :])
             fp_lev_indices = np.argmin(fp_height_diffs, axis=0)
 
-            rho_cumsum = np.cumsum(rho_vals, axis=0)
-            fp_sum_from_lev = rho_cumsum[-1, fp_y_indices, fp_x_indices] - np.where(
-                fp_lev_indices > 0,
-                rho_cumsum[fp_lev_indices - 1, fp_y_indices, fp_x_indices],
-                0
-            )
-            fp_count_from_lev = rho_vals.shape[0] - fp_lev_indices
-            rho_air = fp_sum_from_lev / np.maximum(fp_count_from_lev, 1)
+            # Use local air density at the particle level (STILT Lin et al. 2003: rho at receptor)
+            rho_air = rho_vals[fp_lev_indices, fp_y_indices, fp_x_indices]
             
             # Use STILT-like approach (Lin et al, 2003) but for fixed height
             weights = (mmair / (fp_layer_height * rho_air)) * (dt_step / n_particles)
-            if not isinstance(weights, np.ndarray):
-                fp_lats = np.array([fp_lats])
-                fp_lons = np.array([fp_lons])
-                weights = np.array([weights])
 
             # Add to footprint grid (only boundary layer particles with height weighting)
             footprint_grid.add_particles(fp_lats, fp_lons, weights)

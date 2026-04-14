@@ -123,7 +123,7 @@ def get_bilinear_indices_and_weights(values, coords, coord_min, coord_max, n_coo
     
     weights = (values - coord0) / dcoord
     
-    # Clip weights to [0, 1] range (allows slight extrapolation at boundaries)
+        # Clip weights to [0, 1]: boundary particles snap to the nearest edge cell (no extrapolation)
     weights = np.clip(weights, 0.0, 1.0)
     
     return idx0.astype(np.int32), idx1.astype(np.int32), weights.astype(np.float32)

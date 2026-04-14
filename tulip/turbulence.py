@@ -70,8 +70,7 @@ def calculate_turbulence_at_particles(
         tau_u[:] = 300.0
         tau_v[:] = 300.0
         tau_w[:] = 300.0
-        return (sigma_u**2).astype(np.float32), (sigma_v**2).astype(np.float32), (sigma_w**2).astype(np.float32), \
-               tau_u.astype(np.float32), tau_v.astype(np.float32), tau_w.astype(np.float32)
+        return sigma_u**2, sigma_v**2, sigma_w**2, tau_u, tau_v, tau_w
 
     # --- surface rho and theta_v ---
     # Attempt to fetch surface rho from rho_vals if shaped (lev,y,x), else assume rho_vals already surface-per-particle
@@ -152,7 +151,8 @@ def calculate_turbulence_at_particles(
         sigma_w[idx] = sigma_v[idx].copy()
         # timescales: use typical neutral scaling (pblh fallback if available)
         h_m = np.maximum(pblh[idx], np.maximum(z_m*2.0, 1.0))  # avoid zero pblh
-        tau_u[idx] = 0.5 * h_m / np.maximum(sigma_u[idx], 1e-3) / (1.0 + 15.0 * h_m * f_m / ustar_m)
+        neutral_denom = np.maximum(1.0 + 15.0 * h_m * f_m / ustar_m, 1.0)  # floor at 1 to prevent tau → 0
+        tau_u[idx] = 0.5 * h_m / np.maximum(sigma_u[idx], 1e-3) / neutral_denom
         tau_v[idx] = tau_u[idx].copy()
         tau_w[idx] = tau_u[idx].copy()
 
@@ -205,7 +205,7 @@ def calculate_turbulence_at_particles(
             sigma_w_special = sigma_w[idx_special]
             
             # Protect from division by zero
-            L_safe = np.where(np.abs(L_special) < eps, np.sign(L_special)*eps + (L_special==0)*eps, L_special)
+            L_safe = np.where(np.abs(L_special) < eps, eps, L_special)
             denom_factor = 0.55 - 0.38 * z_minus_z0_special / L_safe
             denom_factor = np.maximum(denom_factor, 0.1)  # Avoid negative/zero denominators
             
@@ -322,8 +322,7 @@ def calculate_turbulence_at_particles(
     tau_w = np.clip(tau_w, 1.0, 72000.0)
 
     # return variances (σ²) to match your earlier API + timescales
-    return (sigma_u**2).astype(np.float32), (sigma_v**2).astype(np.float32), (sigma_w**2).astype(np.float32), \
-           tau_u.astype(np.float32), tau_v.astype(np.float32), tau_w.astype(np.float32)
+    return sigma_u**2, sigma_v**2, sigma_w**2, tau_u, tau_v, tau_w
 
 
 def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
