@@ -8,6 +8,9 @@ def calculate_turbulence_at_particles(
     u_3d, v_3d, height_3d, rho_vals,
     T_surface, heatflux_particles, latitude, ustar_at_particles,
     surface_roughness_particles,
+    lev_coords=None,
+    x_coords=None,
+    y_coords=None,
     scheme='hanna',
     norm_depth_m=500.0,
 ):
@@ -28,7 +31,7 @@ def calculate_turbulence_at_particles(
       - T_surface: 2-m or surface T in K. If q_surface given (kg/kg), theta_v computed; else
         theta_v ~= T_surface assumed (reasonable in many cases but not ideal).
       - pblh_at_particles: mixing-layer height (m). If <=0 or NaN, particles considered FT.
-      - u_3d, v_3d, height_3d are xarray-like objects with .coords for 'lev','y','x' and .values arrays.
+    - u_3d, v_3d, height_3d can be arrays or xarray-like objects.
     """
     # --- safety & constants ---
     eps = 1e-8
@@ -234,17 +237,40 @@ def calculate_turbulence_at_particles(
 
         # shear-based vertical variance proxy (physically consistent units: m/s)
         # Extract arrays from xarray-like objects
-        u_arr = np.asarray(u_3d.values)
-        v_arr = np.asarray(v_3d.values)
-        z_arr = np.asarray(height_3d.values)
-        lev_coords = np.asarray(u_3d.coords['lev'].values)
+        u_arr = np.asarray(u_3d.values if hasattr(u_3d, 'values') else u_3d)
+        v_arr = np.asarray(v_3d.values if hasattr(v_3d, 'values') else v_3d)
+        z_arr = np.asarray(height_3d.values if hasattr(height_3d, 'values') else height_3d)
+
+        if lev_coords is None:
+            if hasattr(u_3d, 'coords') and 'lev' in u_3d.coords:
+                lev_coords_arr = np.asarray(u_3d.coords['lev'].values)
+            else:
+                lev_coords_arr = np.arange(u_arr.shape[0], dtype=float)
+        else:
+            lev_coords_arr = np.asarray(lev_coords)
+
+        if x_coords is None:
+            if hasattr(u_3d, 'coords') and 'x' in u_3d.coords:
+                x_coords_arr = np.asarray(u_3d.coords['x'].values)
+            else:
+                x_coords_arr = np.arange(u_arr.shape[2], dtype=float)
+        else:
+            x_coords_arr = np.asarray(x_coords)
+
+        if y_coords is None:
+            if hasattr(u_3d, 'coords') and 'y' in u_3d.coords:
+                y_coords_arr = np.asarray(u_3d.coords['y'].values)
+            else:
+                y_coords_arr = np.arange(u_arr.shape[1], dtype=float)
+        else:
+            y_coords_arr = np.asarray(y_coords)
 
         # build masked arrays per ft particle
         # Ensure p_part units correspond to lev_coords; find nearest level per FT particle
         p_mask = p_part[idx_ft]
         # find nearest lev index for each particle (handle shapes carefully)
         # produce (nlev, n_ft) diff and argmin along axis=0
-        diffs = np.abs(lev_coords[:, None] - p_mask[None, :])
+        diffs = np.abs(lev_coords_arr[:, None] - p_mask[None, :])
         lev_inds_rel = np.argmin(diffs, axis=0)
         lev_inds = np.clip(lev_inds_rel, 1, u_arr.shape[0]-2)
 
@@ -253,10 +279,12 @@ def calculate_turbulence_at_particles(
         y_safe = np.clip(y_idx[idx_ft], 1, u_arr.shape[1]-2)
 
         # compute finite-difference horizontal derivatives at the particle level
-        dudx = (u_arr[lev_inds, y_safe, x_safe+1] - u_arr[lev_inds, y_safe, x_safe-1]) / np.maximum(2.0 * (u_3d.coords['x'].values[1] - u_3d.coords['x'].values[0]), 1e-6)
-        dudy = (u_arr[lev_inds, y_safe+1, x_safe] - u_arr[lev_inds, y_safe-1, x_safe]) / np.maximum(2.0 * (u_3d.coords['y'].values[1] - u_3d.coords['y'].values[0]), 1e-6)
-        dvdx = (v_arr[lev_inds, y_safe, x_safe+1] - v_arr[lev_inds, y_safe, x_safe-1]) / np.maximum(2.0 * (u_3d.coords['x'].values[1] - u_3d.coords['x'].values[0]), 1e-6)
-        dvdy = (v_arr[lev_inds, y_safe+1, x_safe] - v_arr[lev_inds, y_safe-1, x_safe]) / np.maximum(2.0 * (u_3d.coords['y'].values[1] - u_3d.coords['y'].values[0]), 1e-6)
+        dx = np.maximum(2.0 * (x_coords_arr[1] - x_coords_arr[0]), 1e-6)
+        dy = np.maximum(2.0 * (y_coords_arr[1] - y_coords_arr[0]), 1e-6)
+        dudx = (u_arr[lev_inds, y_safe, x_safe+1] - u_arr[lev_inds, y_safe, x_safe-1]) / dx
+        dudy = (u_arr[lev_inds, y_safe+1, x_safe] - u_arr[lev_inds, y_safe-1, x_safe]) / dy
+        dvdx = (v_arr[lev_inds, y_safe, x_safe+1] - v_arr[lev_inds, y_safe, x_safe-1]) / dx
+        dvdy = (v_arr[lev_inds, y_safe+1, x_safe] - v_arr[lev_inds, y_safe-1, x_safe]) / dy
 
         # vorticity/stretch metrics
         flat_local = np.maximum(np.abs(2.0 * omega_rot * np.sin(np.deg2rad(latitude[idx_ft]))), 1e-6)
@@ -304,7 +332,7 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
                                    z_decay_m=None,
                                    min_sigma_m=0.0):
     """
-    Return mesoscale horizontal variance per particle (sigma^2, m^2/s^2).
+    Return mesoscale component variances per particle (sigma^2, m^2/s^2).
     
     Args:
         x_indices, y_indices: nearest grid integer indices per particle (0-based)
@@ -317,11 +345,14 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
         min_sigma_m: optional minimum sigma (m/s). If <=0, no floor.
         
     Returns:
-        sigma2_meso: (n_particles,) variance in m^2/s^2
+        sigma2_u_meso: (n_particles,) u-component variance in m^2/s^2
+        sigma2_v_meso: (n_particles,) v-component variance in m^2/s^2
+        sigma2_w_meso: (n_particles,) w-component variance in m^2/s^2
     """
     assert window_size % 2 == 1, "window_size must be odd"
     n_particles = len(x_indices)
-    sigma2_meso = np.zeros(n_particles, dtype=float)
+    sigma2_u_meso = np.zeros(n_particles, dtype=float)
+    sigma2_v_meso = np.zeros(n_particles, dtype=float)
 
     # Ensure arrays
     x_idx = np.asarray(x_indices, dtype=int)
@@ -339,27 +370,29 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
         return S / (k*k)
 
     for lev in lev_idx_unique:
-        u2d = np.asarray(u_3d.values[lev])
-        v2d = np.asarray(v_3d.values[lev])
+        u_vals = np.asarray(u_3d.values if hasattr(u_3d, 'values') else u_3d)
+        v_vals = np.asarray(v_3d.values if hasattr(v_3d, 'values') else v_3d)
+        u2d = np.asarray(u_vals[lev])
+        v2d = np.asarray(v_vals[lev])
 
         u_mean = box_mean(u2d, window_size)
         v_mean = box_mean(v2d, window_size)
 
-        u_var = box_mean(u2d*u2d, window_size) - u_mean*u_mean
-        v_var = box_mean(v2d*v2d, window_size) - v_mean*v_mean
-        # ensure non-negative
-        sigma_h2 = np.maximum(u_var + v_var, 0.0)
+        u_var = np.maximum(box_mean(u2d*u2d, window_size) - u_mean*u_mean, 0.0)
+        v_var = np.maximum(box_mean(v2d*v2d, window_size) - v_mean*v_mean, 0.0)
 
         mask = (lev_idx == lev)
         if not np.any(mask):
             continue
 
-        ys = np.clip(y_idx[mask], 0, sigma_h2.shape[0]-1)
-        xs = np.clip(x_idx[mask], 0, sigma_h2.shape[1]-1)
-        sigma2_meso[mask] = sigma_h2[ys, xs]
+        ys = np.clip(y_idx[mask], 0, u_var.shape[0]-1)
+        xs = np.clip(x_idx[mask], 0, u_var.shape[1]-1)
+        sigma2_u_meso[mask] = u_var[ys, xs]
+        sigma2_v_meso[mask] = v_var[ys, xs]
 
     # Apply tuning scale.
-    sigma2_meso *= (turbmeso**2)
+    sigma2_u_meso *= (turbmeso**2)
+    sigma2_v_meso *= (turbmeso**2)
 
     # Optional vertical decay
     if z_decay_m is not None:
@@ -370,14 +403,19 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
             z_arr = np.full(n_particles, float(z_arr))
         elif z_arr.size != n_particles:
             raise ValueError("z_current must be scalar or length n_particles")
-        sigma2_meso *= np.exp(-z_arr / float(z_decay_m))
+        decay = np.exp(-z_arr / float(z_decay_m))
+        sigma2_u_meso *= decay
+        sigma2_v_meso *= decay
 
     # Optional floor: min sigma (std) -> convert to variance
     if float(min_sigma_m) > 0.0:
         min_var = (float(min_sigma_m))**2
-        sigma2_meso = np.maximum(sigma2_meso, min_var)
+        sigma2_u_meso = np.maximum(sigma2_u_meso, min_var)
+        sigma2_v_meso = np.maximum(sigma2_v_meso, min_var)
 
-    return sigma2_meso  # units: m^2/s^2 ; sampling uses sqrt(sigma2_meso)
+    sigma2_w_meso = 0.25 * (sigma2_u_meso + sigma2_v_meso)
+
+    return sigma2_u_meso, sigma2_v_meso, sigma2_w_meso
 
 
 def calculate_drift_correction_hanna(
@@ -387,6 +425,8 @@ def calculate_drift_correction_hanna(
     lat_location,
     ustar_xy,
     H_xy, T_surface_xy,  
+    x_coords=None,
+    y_coords=None,
     tau_L_w_ft=np.float32(100.0),
     norm_depth_m=np.float32(500.0),
     eps=np.float32(1e-8)
@@ -410,8 +450,24 @@ def calculate_drift_correction_hanna(
     L, Ny, Nx = u_vals.shape
     
     # Grid metrics
-    dx = float(u_3d.coords['x'].values[1] - u_3d.coords['x'].values[0])
-    dy = float(u_3d.coords['y'].values[1] - u_3d.coords['y'].values[0])
+    if x_coords is None:
+        if hasattr(u_3d, 'coords') and 'x' in u_3d.coords:
+            x_coords_arr = np.asarray(u_3d.coords['x'].values)
+        else:
+            x_coords_arr = np.arange(Nx, dtype=float)
+    else:
+        x_coords_arr = np.asarray(x_coords)
+
+    if y_coords is None:
+        if hasattr(u_3d, 'coords') and 'y' in u_3d.coords:
+            y_coords_arr = np.asarray(u_3d.coords['y'].values)
+        else:
+            y_coords_arr = np.arange(Ny, dtype=float)
+    else:
+        y_coords_arr = np.asarray(y_coords)
+
+    dx = float(x_coords_arr[1] - x_coords_arr[0]) if x_coords_arr.size > 1 else 1.0
+    dy = float(y_coords_arr[1] - y_coords_arr[0]) if y_coords_arr.size > 1 else 1.0
     
     # Neighbor levels per particle
     k = lev_indices

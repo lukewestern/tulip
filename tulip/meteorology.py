@@ -402,43 +402,24 @@ class MetDataCache:
             heatflux_interp = (w1_2d * data['heatflux_data'][idx1_2d] + w2_2d * data['heatflux_data'][idx2_2d]).astype(np.float32)
             sourfaceroughness_interp = (w1_2d * data['sourfaceroughness_data'][idx1_2d] + w2_2d * data['sourfaceroughness_data'][idx2_2d]).astype(np.float32)
                     
-        # Create minimal xarray wrappers for compatibility with existing code
-        x1d, y1d, lev1d = (self.coordinate_cache['x1d'], 
-                          self.coordinate_cache['y1d'], 
-                          self.coordinate_cache['lev1d'])
-        
-        # Wrap in xarray DataArrays with minimal overhead
-        u_3d = xr.DataArray(u_interp, dims=['lev', 'y', 'x'], 
-                           coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        v_3d = xr.DataArray(v_interp, dims=['lev', 'y', 'x'],
-                           coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        omega_3d = xr.DataArray(omega_interp, dims=['lev', 'y', 'x'],
-                               coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        T_3d = xr.DataArray(T_interp, dims=['lev', 'y', 'x'],
-                           coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        H_3d = xr.DataArray(H_interp, dims=['lev', 'y', 'x'],
-                           coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        PL_3d = xr.DataArray(PL_interp, dims=['lev', 'y', 'x'],
-                            coords={'lev': lev1d, 'y': y1d, 'x': x1d})
-        # ps_2d = xr.DataArray(ps_interp, dims=['y', 'x'],
-        #                     coords={'y': y1d, 'x': x1d})
-        pblh_xy = xr.DataArray(pblh_interp, dims=['y', 'x'],
-                              coords={'y': y1d, 'x': x1d})
-        phis_xy = xr.DataArray(phis_interp, dims=['y', 'x'], 
-                              coords={'y': y1d, 'x': x1d})
-        ustar_xy = xr.DataArray(ustar_interp, dims=['y', 'x'],
-                                   coords={'y': y1d, 'x': x1d})
-        Ts_xy = xr.DataArray(Ts_interp, dims=['y', 'x'],
-                            coords={'y': y1d, 'x': x1d})
-        heatflux_xy = xr.DataArray(heatflux_interp, dims=['y', 'x'],
-                                  coords={'y': y1d, 'x': x1d})
-        sourfaceroughness_xy = xr.DataArray(sourfaceroughness_interp, dims=['y', 'x'],
-                                           coords={'y': y1d, 'x': x1d})
+        # NumPy-only fast path (avoid per-timestep xarray object construction)
+        height_3d = H_interp - phis_interp[np.newaxis, :, :] / 9.81
+        rho_3d = PL_interp / (self.R_gas * T_interp)
 
-        height_3d = H_3d - phis_xy / 9.81
-        rho_3d = PL_3d / (self.R_gas * T_3d)
-
-        return u_3d, v_3d, omega_3d, T_3d, height_3d, PL_3d, rho_3d, pblh_xy, ustar_xy, Ts_xy, heatflux_xy, sourfaceroughness_xy
+        return (
+            u_interp,
+            v_interp,
+            omega_interp,
+            T_interp,
+            height_3d.astype(np.float32),
+            PL_interp,
+            rho_3d.astype(np.float32),
+            pblh_interp,
+            ustar_interp,
+            Ts_interp,
+            heatflux_interp,
+            sourfaceroughness_interp,
+        )
     
     def clear_cache(self):
         """Clear all caches"""

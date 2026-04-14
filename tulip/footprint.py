@@ -189,10 +189,23 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         raise ValueError("duration_hours must be specified")
     if duration_hours <= 0:
         raise ValueError("duration_hours must be > 0")
+    if dt <= 0:
+        raise ValueError("dt must be > 0")
+    if n_particles <= 0:
+        raise ValueError("n_particles must be > 0")
+    if resolution_x <= 0 or resolution_y <= 0:
+        raise ValueError("resolution_x and resolution_y must be > 0")
+    if fp_layer_height <= 0:
+        raise ValueError("fp_layer_height must be > 0")
+    if ztop <= 0:
+        raise ValueError("ztop must be > 0")
     # Convert start_time to datetime64
     start_time = np.datetime64(start_time)
     # Determine end_time
-    end_time = start_time - np.timedelta64(int(duration_hours * 3600), 's')
+    duration_seconds = int(np.round(duration_hours * 3600.0))
+    if duration_seconds <= 0:
+        raise ValueError("duration_hours is too small relative to second-level precision")
+    end_time = start_time - np.timedelta64(duration_seconds, 's')
     # Validate time range
     if start_time <= end_time:
         raise ValueError("start_time must be later than end_time for backward integration")
@@ -236,7 +249,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
     
     # Create time array for backward integration
     total_duration_seconds = (start_time - end_time) / np.timedelta64(1, 's')
-    n_timesteps_back = int(total_duration_seconds / dt)
+    n_timesteps_back = int(np.ceil(total_duration_seconds / dt))
     
     print(f"Time range: {start_time} → {end_time}")
     print(f"Duration: {total_duration_seconds/3600:.1f} hours ({n_timesteps_back} steps)")
@@ -274,6 +287,9 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
     w_turb_current = np.random.normal(0, 1.0, n_particles)  # Adjust as needed
     
     print("Starting backward transport simulation...")
+
+    # Spatial lookup cache is static for a fixed met domain/grid; build once after first load
+    spatial_cache = None
     
     # ===== BACKWARD TRANSPORT LOOP =====
     for t in range(n_timesteps_back):
@@ -281,8 +297,14 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Number of particles remaining in domain
         n_particles_domain = len(x_current)
 
-        # Calculate current time (backward from start_time)
-        current_time = start_time - np.timedelta64(int(t * dt), 's')
+        # Calculate current time and effective timestep (backward from start_time)
+        elapsed_seconds = t * dt
+        remaining_seconds = total_duration_seconds - elapsed_seconds
+        if remaining_seconds <= 0:
+            break
+        dt_step = min(dt, remaining_seconds)
+        elapsed_ns = int(np.round(elapsed_seconds * 1e9))
+        current_time = start_time - np.timedelta64(elapsed_ns, 'ns')
         
         # Convert particle positions to lat/lon for data lookup
         current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
@@ -299,23 +321,27 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                 if met_interval_s > 0:
                     tau_meso = 0.5 * met_interval_s
         
-        # Create spatial cache for interpolation
-        lat2d = met_cache.coordinate_cache['lat2d']
-        lon2d = met_cache.coordinate_cache['lon2d']
-        spatial_cache = create_spatial_lookup_cache(u_3d, lat2d, lon2d)
+        # Create spatial cache once (grid geometry does not change with time)
+        if spatial_cache is None:
+            lat2d = met_cache.coordinate_cache['lat2d']
+            lon2d = met_cache.coordinate_cache['lon2d']
+            spatial_cache = create_spatial_lookup_cache(u_3d, lat2d, lon2d)
+            lat2d = met_cache.coordinate_cache['lat2d']
+        else:
+            lat2d = met_cache.coordinate_cache['lat2d']
         
         # Get wind data at particle locations
-        u_vals = u_3d.values
-        v_vals = v_3d.values
-        omega_vals = omega_3d.values
-        T_vals = T_3d.values
-        height_vals = height_3d.values
-        press_vals = PL_3d.values
-        rho_vals = rho_3d.values
-        ustar_vals = ustar_xy.values
-        Ts_vals = Ts_xy.values
-        heatflux_vals = heatflux_xy.values
-        surface_roughness_vals = sourfaceroughness_xy.values
+        u_vals = u_3d
+        v_vals = v_3d
+        omega_vals = omega_3d
+        T_vals = T_3d
+        height_vals = height_3d
+        press_vals = PL_3d
+        rho_vals = rho_3d
+        ustar_vals = ustar_xy
+        Ts_vals = Ts_xy
+        heatflux_vals = heatflux_xy
+        surface_roughness_vals = sourfaceroughness_xy
         
         if spatial_interp == 'bilinear':
             # ===== BILINEAR INTERPOLATION WITH VERTICAL LOG-LINEAR =====
@@ -361,11 +387,13 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             p_corners_flat, _ = interpolate_vertical_log_linear(press_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
             
             # Reshape back to (n_particles, n_corners)
-            u_corners = u_corners_flat.reshape((n_particles_domain, n_corners))
-            v_corners = v_corners_flat.reshape((n_particles_domain, n_corners))
-            omega_corners = omega_corners_flat.reshape((n_particles_domain, n_corners))
-            T_corners = T_corners_flat.reshape((n_particles_domain, n_corners))
-            p_corners = p_corners_flat.reshape((n_particles_domain, n_corners))
+            # Flat arrays are corner-major because of x_corners.T.ravel(), so reshape as
+            # (n_corners, n_particles) then transpose to recover per-particle corner grouping.
+            u_corners = u_corners_flat.reshape((n_corners, n_particles_domain)).T
+            v_corners = v_corners_flat.reshape((n_corners, n_particles_domain)).T
+            omega_corners = omega_corners_flat.reshape((n_corners, n_particles_domain)).T
+            T_corners = T_corners_flat.reshape((n_corners, n_particles_domain)).T
+            p_corners = p_corners_flat.reshape((n_corners, n_particles_domain)).T
             
             # Apply horizontal bilinear weights: (n_particles, 4) * (n_particles, 4) -> (n_particles,)
             u_vals_interp = np.sum(u_corners * h_weights, axis=1)
@@ -384,7 +412,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             T_surface = bilinear_interpolate_2d(
                 Ts_vals, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
             pblh_at_particles = bilinear_interpolate_2d(
-                pblh_xy.values, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
+                pblh_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
             
             # For turbulence calculations that need grid indices, use center point
             y_indices_center = ((lat_idx0 + lat_idx1) / 2).astype(np.int32)
@@ -399,27 +427,19 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             
         else:
             # ===== NEAREST-NEIGHBOUR INTERPOLATION =====
-            # Find nearest grid indices using searchsorted + vectorized correction
-            lat_indices_raw = np.searchsorted(spatial_cache['lat_coords'], current_lats)
-            lon_indices_raw = np.searchsorted(spatial_cache['lon_coords'], current_lons)
-            
-            # Refine to nearest neighbor (vectorized)
-            lat_indices = lat_indices_raw.copy()
-            valid_lat = (lat_indices_raw > 0) & (lat_indices_raw < spatial_cache['nlat'])
-            if np.any(valid_lat):
-                dist_below = np.abs(current_lats[valid_lat] - spatial_cache['lat_coords'][lat_indices_raw[valid_lat]-1])
-                dist_above = np.abs(current_lats[valid_lat] - spatial_cache['lat_coords'][lat_indices_raw[valid_lat]])
-                closer_below = dist_below < dist_above
-                lat_indices[valid_lat] = np.where(closer_below, lat_indices_raw[valid_lat]-1, lat_indices_raw[valid_lat])
-            
-            lon_indices = lon_indices_raw.copy()
-            valid_lon = (lon_indices_raw > 0) & (lon_indices_raw < spatial_cache['nlon'])
-            if np.any(valid_lon):
-                dist_below = np.abs(current_lons[valid_lon] - spatial_cache['lon_coords'][lon_indices_raw[valid_lon]-1])
-                dist_above = np.abs(current_lons[valid_lon] - spatial_cache['lon_coords'][lon_indices_raw[valid_lon]])
-                closer_below = dist_below < dist_above
-                lon_indices[valid_lon] = np.where(closer_below, lon_indices_raw[valid_lon]-1, lon_indices_raw[valid_lon])
-            
+            # Fast path for regular grids: direct nearest index arithmetic
+            if spatial_cache['nlat'] > 1 and spatial_cache['nlon'] > 1:
+                lat0 = spatial_cache['lat_coords'][0]
+                lon0 = spatial_cache['lon_coords'][0]
+                dlat = spatial_cache['dlat']
+                dlon = spatial_cache['dlon']
+                lat_indices = np.rint((current_lats - lat0) / dlat).astype(np.int32)
+                lon_indices = np.rint((current_lons - lon0) / dlon).astype(np.int32)
+            else:
+                # Safe fallback for degenerate/single-point dimensions
+                lat_indices = np.searchsorted(spatial_cache['lat_coords'], current_lats).astype(np.int32)
+                lon_indices = np.searchsorted(spatial_cache['lon_coords'], current_lons).astype(np.int32)
+
             # Clip to valid range
             lat_indices = np.clip(lat_indices, 0, spatial_cache['nlat'] - 1)
             lon_indices = np.clip(lon_indices, 0, spatial_cache['nlon'] - 1)
@@ -433,7 +453,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             heatflux_particles = heatflux_vals[y_indices, x_indices]
             surface_roughness_particles = surface_roughness_vals[y_indices, x_indices]
             T_surface = Ts_vals[y_indices, x_indices]
-            pblh_at_particles = pblh_xy.values[y_indices, x_indices]
+            pblh_at_particles = pblh_xy[y_indices, x_indices]
             
             # Extract meteorological variables at particle locations
             height_agl_profiles = height_vals[:, y_indices, x_indices]
@@ -462,10 +482,13 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                     calculate_turbulence_at_particles(x_indices, y_indices, z_current, p_particles, pblh_at_particles, 
                                         u_3d, v_3d, height_3d, rho_vals,
                                         T_surface, heatflux_particles, current_lats, ustar_particles, surface_roughness_particles,
+                                        lev_coords=met_cache.coordinate_cache['lev1d'],
+                                        x_coords=met_cache.coordinate_cache['x1d'],
+                                        y_coords=met_cache.coordinate_cache['y1d'],
                                         scheme=turbulence_scheme)
 
-        # Enforce minimum tau for numerical stability (tau >= dt/2) 
-        min_tau_allowed = dt / 2.0
+        # Enforce minimum tau for numerical stability (tau >= dt_step/2)
+        min_tau_allowed = dt_step / 2.0
         # Ensure arrays and scalars are handled consistently
         tau_L_u_current = np.maximum(tau_L_u_current, min_tau_allowed)
         tau_L_v_current = np.maximum(tau_L_v_current, min_tau_allowed)
@@ -474,13 +497,13 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         tau_meso = max(tau_meso, min_tau_allowed)
 
         # Langevin equations
-        decay_u = np.exp(-dt / tau_L_u_current)
-        decay_v = np.exp(-dt / tau_L_v_current)
+        decay_u = np.exp(-dt_step / tau_L_u_current)
+        decay_v = np.exp(-dt_step / tau_L_v_current)
         noise_amp_u = np.sqrt(sigma2_u_current * (1 - decay_u**2))
         noise_amp_v = np.sqrt(sigma2_v_current * (1 - decay_v**2))
         
         # Vertical (dynamic parameters)
-        decay_w = np.exp(-dt / tau_L_w_current)
+        decay_w = np.exp(-dt_step / tau_L_w_current)
         noise_amp_w = np.sqrt(sigma2_w_current * (1 - decay_w**2))
         
         # Generate white noise
@@ -500,37 +523,40 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                 u_3d, v_3d, pblh_xy,
                 lat2d,
                 ustar_xy,
-                heatflux_vals, Ts_vals
+                heatflux_vals, Ts_vals,
+                x_coords=met_cache.coordinate_cache['x1d'],
+                y_coords=met_cache.coordinate_cache['y1d']
             )
 
-        w_turb_current += drift_correction * dt
+        w_turb_current += drift_correction * dt_step
 
         # Add mesoscale turbulence term, given the coarse resolution  
         # Note: should probably refine the "turbmeso" parameter.
-        sigma2_meso = calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
-                                   u_3d, v_3d, lev_indices, turbmeso=0.25)
+        sigma2_u_meso, sigma2_v_meso, sigma2_w_meso = calculate_mesoscale_turbulence(
+            x_indices, y_indices, z_current,
+            u_3d, v_3d, lev_indices, turbmeso=0.25
+        )
          
         # Generate additional random perturbations
-        # Initialize mesoscale velocities if first timestep
+        # Initialize mesoscale component velocities if first timestep
         if t == 0:
             u_meso_current = np.zeros(n_particles_domain)
             v_meso_current = np.zeros(n_particles_domain)
             w_meso_current = np.zeros(n_particles_domain)
-        
-        # Mesoscale turbulence 
-        # Note: would be good to also refine the sigma2_w_meso scaling
-        decay_meso = np.exp(-dt / tau_meso)
-        noise_amp_meso = np.sqrt(sigma2_meso * (1 - decay_meso**2))
-        sigma2_w_meso = (0.5 * np.sqrt(sigma2_meso))**2 # Say sigma2_w_meso approx half horizontal
+
+        # Mesoscale turbulence (component-wise, FLEXPART-style)
+        decay_meso = np.exp(-dt_step / tau_meso)
+        noise_amp_meso_u = np.sqrt(sigma2_u_meso * (1 - decay_meso**2))
+        noise_amp_meso_v = np.sqrt(sigma2_v_meso * (1 - decay_meso**2))
         noise_amp_meso_w = np.sqrt(sigma2_w_meso * (1 - decay_meso**2))
         
         xi_meso_u = np.random.normal(0, 1, size=n_particles_domain)
         xi_meso_v = np.random.normal(0, 1, size=n_particles_domain)
         xi_meso_w = np.random.normal(0, 1, size=n_particles_domain)
         
-        # Update mesoscale velocities
-        u_meso_current = u_meso_current * decay_meso + noise_amp_meso * xi_meso_u
-        v_meso_current = v_meso_current * decay_meso + noise_amp_meso * xi_meso_v
+        # Update mesoscale component velocities
+        u_meso_current = u_meso_current * decay_meso + noise_amp_meso_u * xi_meso_u
+        v_meso_current = v_meso_current * decay_meso + noise_amp_meso_v * xi_meso_v
         w_meso_current = w_meso_current * decay_meso + noise_amp_meso_w * xi_meso_w
 
         # Add mesoscale to total turbulent velocity
@@ -541,7 +567,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         # Apply PBL boundary interaction using Thomson et al. (1997) critical velocity approach
         w_turb_current, _ = pbl_boundary_interaction_sigma_w_critical(
             z_current, w_turb_current, pblh_at_particles,
-            np.sqrt(sigma2_w_current), dt
+            np.sqrt(sigma2_w_current), dt_step
         )
 
         # Total velocities
@@ -550,9 +576,9 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         w_total = w_wind + w_turb_current
         
         # Update positions 
-        x_current = x_current + u_total * dt
-        y_current = y_current + v_total * dt
-        z_current = z_current + w_total * dt
+        x_current = x_current + u_total * dt_step
+        y_current = y_current + v_total * dt_step
+        z_current = z_current + w_total * dt_step
         
         # Reflect particles at surface boundaries (currently they disappear at the top)
         z_current, w_turb_current = vertical_boundary_reflection(z_current, w_turb_current, ztop)
@@ -617,7 +643,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
             rho_air = fp_sum_from_lev / np.maximum(fp_count_from_lev, 1)
             
             # Use STILT-like approach (Lin et al, 2003) but for fixed height
-            weights = (mmair / (fp_layer_height * rho_air)) * (dt / n_particles)
+            weights = (mmair / (fp_layer_height * rho_air)) * (dt_step / n_particles)
             if not isinstance(weights, np.ndarray):
                 fp_lats = np.array([fp_lats])
                 fp_lons = np.array([fp_lons])
@@ -649,8 +675,8 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
 
         # Progress indicator 
         if n_timesteps_back > 10 and t % max(1, n_timesteps_back // 10) == 0:
-            hours_complete = t * dt / 3600
-            print(f"  Progress: {t/n_timesteps_back*100:.0f}% ({hours_complete:.1f} hours back)")
+            hours_complete = min(total_duration_seconds, (t + 1) * dt) / 3600
+            print(f"  Progress: {(t + 1)/n_timesteps_back*100:.0f}% ({hours_complete:.1f} hours back)")
     
     print(f"✅ Footprint calculation complete!")
 
