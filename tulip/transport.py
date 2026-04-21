@@ -131,11 +131,10 @@ def vertical_boundary_reflection(z, w, ztop):
     Returns:
         z, w: updated heights and velocities
     """
-    # Reflect at ground
-    # Allow for some loss of kinetic energy on bounce
-    ground_hits = z <= 1.0
-    w[ground_hits] = 0.7 * np.abs(w[ground_hits])
-    z[ground_hits] = np.clip(2.0 - z[ground_hits], 1.0, ztop)
+    # Reflect at ground (elastic)
+    ground_hits = z <= 0.0
+    w[ground_hits] = np.abs(w[ground_hits])
+    z[ground_hits] = np.abs(z[ground_hits])
     
     # If particle hits top, reverse vertical turbulent velocity AND reflect position
     # Uncomment if needed:
