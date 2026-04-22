@@ -483,7 +483,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         w_wind = -w_wind 
         
         # Calculate turbulence at each particle location
-        sigma2_u_current, sigma2_v_current, sigma2_w_current, tau_L_u_current, tau_L_v_current, tau_L_w_current = \
+        sigma2_u_current, sigma2_v_current, sigma2_w_current, tau_L_u_current, tau_L_v_current, tau_L_w_current, dsigwdz_current = \
                     calculate_turbulence_at_particles(x_indices, y_indices, z_current, p_particles, pblh_at_particles, 
                                         u_3d, v_3d, height_3d, rho_vals,
                                         T_surface, heatflux_particles, current_lats, ustar_particles, surface_roughness_particles,
@@ -522,13 +522,12 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         w_turb_current = w_turb_current * decay_w + noise_amp_w * xi_w
 
         # Add draft correction term for vertical turbulence (Thomson 1984)
+        in_bl_current = z_current <= pblh_at_particles
         drift_correction = calculate_drift_correction_hanna(
                 x_indices, y_indices, lev_indices,
-                height_vals, press_vals, rho_vals,
-                u_3d, v_3d, pblh_xy,
-                lat2d,
-                ustar_xy,
-                heatflux_vals, Ts_vals,
+                height_vals, rho_vals,
+                u_3d, v_3d, lat2d,
+                sigma2_w_current, dsigwdz_current, in_bl_current,
                 x_coords=met_cache.coordinate_cache['x1d'],
                 y_coords=met_cache.coordinate_cache['y1d']
             )
