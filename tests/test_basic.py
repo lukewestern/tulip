@@ -68,11 +68,11 @@ def test_create_footprint_dataset():
     ds = create_footprint_dataset(grid, "2020-01-01T00:00")
     
     # Check dataset structure
-    assert 'footprint' in ds.data_vars
+    assert 'srr' in ds.data_vars
     assert 'latitude' in ds.coords
     assert 'longitude' in ds.coords
     assert 'time' in ds.coords
-    assert ds.footprint.shape == (1, 10, 10)
+    assert ds.srr.shape == (1, 10, 10)
 
 
 def test_coordinate_array_handling():

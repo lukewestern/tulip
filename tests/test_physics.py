@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from tulip.transport import (
-    pbl_boundary_interaction_sigma_w_critical,
+    pbl_boundary_interaction,
     vertical_boundary_reflection,
 )
 from tulip.turbulence import (
@@ -41,7 +41,7 @@ def test_pbl_interaction_upward_crossing_transmits_when_above_critical_speed():
     pblh = np.array([100.0])
     sigma_w_below = np.array([2.0])
 
-    w_new, crossed = pbl_boundary_interaction_sigma_w_critical(
+    w_new, crossed = pbl_boundary_interaction(
         z=z,
         w_turb=w,
         pblh=pblh,
@@ -61,7 +61,7 @@ def test_pbl_interaction_upward_crossing_reflects_when_below_critical_speed():
     pblh = np.array([100.0])
     sigma_w_below = np.array([2.0])
 
-    w_new, crossed = pbl_boundary_interaction_sigma_w_critical(
+    w_new, crossed = pbl_boundary_interaction(
         z=z,
         w_turb=w,
         pblh=pblh,
@@ -81,7 +81,7 @@ def test_pbl_interaction_downward_crossing_transmit_and_reflect_cases():
     pblh = np.array([100.0, 100.0])
     sigma_w_below = np.array([1.0, 1.0])
 
-    w_new, crossed = pbl_boundary_interaction_sigma_w_critical(
+    w_new, crossed = pbl_boundary_interaction(
         z=z,
         w_turb=w,
         pblh=pblh,
@@ -98,13 +98,13 @@ def test_pbl_interaction_downward_crossing_transmit_and_reflect_cases():
 
 
 def test_vertical_boundary_reflection_ground_bounce_applies_position_and_energy_loss():
-    z = np.array([0.5, 5.0])
+    z = np.array([-0.5, 5.0])
     w = np.array([-4.0, -1.0])
 
     z_new, w_new = vertical_boundary_reflection(z.copy(), w.copy(), ztop=10.0)
 
-    assert z_new[0] == pytest.approx(1.5)
-    assert w_new[0] == pytest.approx(2.8)
+    assert z_new[0] == pytest.approx(0.5)
+    assert w_new[0] == pytest.approx(4.0)
     assert z_new[1] == pytest.approx(5.0)
     assert w_new[1] == pytest.approx(-1.0)
 
@@ -126,7 +126,7 @@ def test_turbulence_default_scheme_returns_expected_constants():
     ustar = np.ones(n, dtype=float) * 0.3
     z0 = np.ones(n, dtype=float) * 0.1
 
-    sigma2_u, sigma2_v, sigma2_w, tau_u, tau_v, tau_w = calculate_turbulence_at_particles(
+    sigma2_u, sigma2_v, sigma2_w, tau_u, tau_v, tau_w, _ = calculate_turbulence_at_particles(
         x_indices=x_idx,
         y_indices=y_idx,
         z_particles=z,
@@ -175,7 +175,7 @@ def test_turbulence_hanna_returns_positive_finite_values_for_bl_and_ft_particles
     ustar = np.array([0.3, 0.3])
     z0 = np.array([0.1, 0.1])
 
-    sigma2_u, sigma2_v, sigma2_w, tau_u, tau_v, tau_w = calculate_turbulence_at_particles(
+    sigma2_u, sigma2_v, sigma2_w, tau_u, tau_v, tau_w, _ = calculate_turbulence_at_particles(
         x_indices=x_idx,
         y_indices=y_idx,
         z_particles=z,
@@ -269,10 +269,10 @@ def test_mesoscale_turbulence_rejects_even_window_size():
 
 
 @pytest.mark.parametrize(
-    ("heat_flux", "label"),
-    [(-100.0, "stable"), (0.1, "neutral"), (100.0, "unstable")],
+    ("sigma2_w_val", "dsigwdz_val", "label"),
+    [(0.1, -0.001, "stable"), (0.25, -0.0002, "neutral"), (0.5, 0.001, "unstable")],
 )
-def test_drift_correction_hanna_boundary_layer_branches_return_finite_values(heat_flux, label):
+def test_drift_correction_hanna_boundary_layer_branches_return_finite_values(sigma2_w_val, dsigwdz_val, label):
     (
         height_vals,
         press_vals,
@@ -289,17 +289,11 @@ def test_drift_correction_hanna_boundary_layer_branches_return_finite_values(hea
         y_indices=np.array([1]),
         lev_indices=np.array([2]),
         height_vals=height_vals,
-        press_vals=press_vals,
         rho_vals=rho_vals,
         u_3d=u_3d,
-        v_3d=v_3d,
-        pblh_xy=pblh_xy,
-        lat_location=45.0,
-        ustar_xy=ustar_xy,
-        H_xy=np.ones((3, 3), dtype=float) * heat_flux,
-        T_surface_xy=t_surface_xy,
-        x_coords=np.array([0.0, 1.0, 2.0]),
-        y_coords=np.array([0.0, 1.0, 2.0]),
+        sigma2_w=np.array([sigma2_w_val]),
+        dsigwdz=np.array([dsigwdz_val]),
+        in_bl=np.array([True]),
     )
 
     assert drift.shape == (1,), label
@@ -318,28 +312,22 @@ def test_drift_correction_hanna_boundary_layer_regimes_produce_distinct_results(
         t_surface_xy,
     ) = _make_drift_test_fields([1200.0, 900.0, 600.0, 300.0])
 
-    def run_for_heat_flux(heat_flux):
+    def run_for_sigma(sigma2_w_val, dsigwdz_val):
         return calculate_drift_correction_hanna(
             x_indices=np.array([1]),
             y_indices=np.array([1]),
             lev_indices=np.array([2]),
             height_vals=height_vals,
-            press_vals=press_vals,
             rho_vals=rho_vals,
             u_3d=u_3d,
-            v_3d=v_3d,
-            pblh_xy=pblh_xy,
-            lat_location=45.0,
-            ustar_xy=ustar_xy,
-            H_xy=np.ones((3, 3), dtype=float) * heat_flux,
-            T_surface_xy=t_surface_xy,
-            x_coords=np.array([0.0, 1.0, 2.0]),
-            y_coords=np.array([0.0, 1.0, 2.0]),
+            sigma2_w=np.array([sigma2_w_val]),
+            dsigwdz=np.array([dsigwdz_val]),
+            in_bl=np.array([True]),
         )[0]
 
-    stable = run_for_heat_flux(-100.0)
-    neutral = run_for_heat_flux(0.1)
-    unstable = run_for_heat_flux(100.0)
+    stable = run_for_sigma(0.1, -0.001)
+    neutral = run_for_sigma(0.25, -0.0002)
+    unstable = run_for_sigma(0.5, 0.001)
 
     assert not np.isclose(stable, neutral)
     assert not np.isclose(neutral, unstable)
@@ -363,17 +351,11 @@ def test_drift_correction_hanna_free_troposphere_branch_returns_finite_nonzero_v
         y_indices=np.array([1]),
         lev_indices=np.array([2]),
         height_vals=height_vals,
-        press_vals=press_vals,
         rho_vals=rho_vals,
         u_3d=u_3d,
-        v_3d=v_3d,
-        pblh_xy=pblh_xy,
-        lat_location=45.0,
-        ustar_xy=ustar_xy,
-        H_xy=np.ones((3, 3), dtype=float) * 10.0,
-        T_surface_xy=t_surface_xy,
-        x_coords=np.array([0.0, 1.0, 2.0]),
-        y_coords=np.array([0.0, 1.0, 2.0]),
+        sigma2_w=np.array([0.5]),
+        dsigwdz=np.array([0.0]),
+        in_bl=np.array([False]),
     )
 
     assert drift.shape == (1,)
@@ -398,17 +380,11 @@ def test_drift_correction_hanna_handles_nearly_zero_vertical_spacing_without_nan
         y_indices=np.array([1]),
         lev_indices=np.array([1]),
         height_vals=height_vals,
-        press_vals=press_vals,
         rho_vals=rho_vals,
         u_3d=u_3d,
-        v_3d=v_3d,
-        pblh_xy=pblh_xy,
-        lat_location=45.0,
-        ustar_xy=ustar_xy,
-        H_xy=np.ones((3, 3), dtype=float) * -100.0,
-        T_surface_xy=t_surface_xy,
-        x_coords=np.array([0.0, 1.0, 2.0]),
-        y_coords=np.array([0.0, 1.0, 2.0]),
+        sigma2_w=np.array([0.25]),
+        dsigwdz=np.array([-0.001]),
+        in_bl=np.array([True]),
     )
 
     assert drift.shape == (1,)
