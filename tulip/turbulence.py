@@ -439,11 +439,8 @@ def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
 def calculate_drift_correction_hanna(
     x_indices, y_indices, lev_indices,
     height_vals, rho_vals,
-    u_3d, v_3d,
-    lat_location,
+    u_3d, 
     sigma2_w, dsigwdz, in_bl,
-    x_coords=None,
-    y_coords=None,
     eps=np.float32(1e-8)
 ):
     """

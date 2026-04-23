@@ -10,7 +10,7 @@ from .turbulence import (
     calculate_drift_correction_hanna
 )
 from .transport import (
-    pbl_boundary_interaction_sigma_w_critical,
+    pbl_boundary_interaction,
     vertical_boundary_reflection
 )
 from .utils import (
@@ -87,7 +87,7 @@ def create_footprint_dataset(footprint_grid, release_time):
     # Create dataset with coordinates
     ds = xr.Dataset(
         data_vars={
-            'footprint': (('time', 'latitude', 'longitude'), 
+            'srr': (('time', 'latitude', 'longitude'), 
                          footprint_grid.footprint[np.newaxis, :, :]),
         },
         coords={
@@ -100,9 +100,9 @@ def create_footprint_dataset(footprint_grid, release_time):
         attrs={
             'resolution_x': footprint_grid.resolution_x,
             'resolution_y': footprint_grid.resolution_y,
-            'units': 's',
-            'long_name': 'Surface Influence Footprint',
-            'description': 'Particle residence time per grid cell (height-weighted)',
+            'units': '(mol/mol)/(mol/m2/s)',  
+            'long_name': 'source_receptor_relationship',
+            'description': 'Footprint grid representing the source-receptor relationship for a given release time. Each cell value represents the contribution of emissions from that location to the receptor at the specified time, in units of (mol/mol)/(mol/m2/s).',
         }
     )
 
@@ -526,10 +526,8 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         drift_correction = calculate_drift_correction_hanna(
                 x_indices, y_indices, lev_indices,
                 height_vals, rho_vals,
-                u_3d, v_3d, lat2d,
-                sigma2_w_current, dsigwdz_current, in_bl_current,
-                x_coords=met_cache.coordinate_cache['x1d'],
-                y_coords=met_cache.coordinate_cache['y1d']
+                u_3d, 
+                sigma2_w_current, dsigwdz_current, in_bl_current
             )
 
         w_turb_current += drift_correction * dt_step
@@ -562,7 +560,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         w_turb_current += w_meso_current
         
         # Apply PBL boundary interaction using Thomson et al. (1997) critical velocity approach
-        w_turb_current, _ = pbl_boundary_interaction_sigma_w_critical(
+        w_turb_current, _ = pbl_boundary_interaction(
             z_current, w_turb_current, pblh_at_particles,
             np.sqrt(sigma2_w_current), dt_step
         )
@@ -577,9 +575,9 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         y_current = y_current + v_total * dt_step
         z_current = z_current + w_total * dt_step
         
-            # Reflect particles at the surface; top boundary is deliberately absorbing —
-            # particles exceeding ztop are removed below, since stratospheric transport
-            # operates on different timescales and is not represented by the met data.
+        # Reflect particles at the surface; top boundary is deliberately absorbing —
+        # particles exceeding ztop are removed below, since stratospheric transport
+        # operates on different timescales and is not represented by the met data.
         z_current, w_turb_current = vertical_boundary_reflection(z_current, w_turb_current, ztop)
         
         # ===== Footprint calculation =====

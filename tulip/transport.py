@@ -2,7 +2,7 @@
 
 import numpy as np
 
-def pbl_boundary_interaction_sigma_w_critical(z, w_turb, pblh, sigma_w_below, dt,
+def pbl_boundary_interaction(z, w_turb, pblh, sigma_w_below, dt,
                                               sigma_w_ft=0.25, handle_pbl_jump="fixed_ratio"):
     """
     Thomson et al. (1997) Gaussian PBL-top interaction using critical velocity approach.
