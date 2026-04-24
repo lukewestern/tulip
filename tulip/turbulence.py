@@ -324,7 +324,28 @@ def calculate_turbulence_at_particles(
 
         epsilon = np.clip((Phi * delta_V_norm**2) / 24.0, 1e-6, 1.0)
         sigma_w[idx_ft] = np.sqrt(epsilon * tau_w[idx_ft])
-   
+
+        # Compute dsigwdz numerically for FT particles (needed for well-mixed drift correction).
+        # Evaluate sigma_w at levels km and kp using the same Brown formula, then central-difference.
+        speed_k0 = np.sqrt(u_arr[lev_inds, y_safe, x_safe]**2 + v_arr[lev_inds, y_safe, x_safe]**2)
+        kmm = np.clip(lev_inds - 2, 0, u_arr.shape[0] - 1)
+        kpp = np.clip(lev_inds + 2, 0, u_arr.shape[0] - 1)
+        speed_kmm = np.sqrt(u_arr[kmm, y_safe, x_safe]**2 + v_arr[kmm, y_safe, x_safe]**2)
+        speed_kpp = np.sqrt(u_arr[kpp, y_safe, x_safe]**2 + v_arr[kpp, y_safe, x_safe]**2)
+
+        delta_V_down = np.abs(speed_k0 - speed_kmm)
+        dz_down = np.maximum(np.abs(z_arr[lev_inds, y_safe, x_safe] - z_arr[kmm, y_safe, x_safe]), 1e-3)
+        epsilon_down = np.clip((Phi * (delta_V_down * (norm_depth_m / dz_down))**2) / 24.0, 1e-6, 1.0)
+        sigma_w_down = np.sqrt(epsilon_down * tau_w[idx_ft])
+
+        delta_V_up = np.abs(speed_kpp - speed_k0)
+        dz_up = np.maximum(np.abs(z_arr[kpp, y_safe, x_safe] - z_arr[lev_inds, y_safe, x_safe]), 1e-3)
+        epsilon_up = np.clip((Phi * (delta_V_up * (norm_depth_m / dz_up))**2) / 24.0, 1e-6, 1.0)
+        sigma_w_up = np.sqrt(epsilon_up * tau_w[idx_ft])
+
+        dz_cent = np.maximum(np.abs(z_arr[kp, y_safe, x_safe] - z_arr[km, y_safe, x_safe]), 1e-3)
+        dsigwdz[idx_ft] = (sigma_w_up - sigma_w_down) / dz_cent
+
 
     # --- final clipping and consistency ---
     # reasonable bounds (std dev: m/s)
@@ -494,7 +515,7 @@ def calculate_drift_correction_hanna(
         drift[ib] = (2.0 * sw * dsigwdz[ib]
                      + sigma2_w[ib] * drho_dz / np.maximum(rho_k, eps)).astype(np.float32)
 
-    # --- FT: density-gradient correction only (sigma_w gradient ~ 0 above PBL) ---
+    # --- FT: full well-mixed correction (sigma_w gradient + density gradient) ---
     if np.any(~in_bl):
         ift  = np.where(~in_bl)[0]
         kf   = k[ift];  km_f = k_m[ift];  kp_f = k_p[ift]
@@ -511,7 +532,9 @@ def calculate_drift_correction_hanna(
                          np.sign(dz_ft) * eps + (dz_ft == 0) * eps, dz_ft)
         drho_dz_ft = (rho_kp_ft - rho_km_ft) / dz_ft
 
-        drift[ift] = (sigma2_w[ift] * drho_dz_ft
+        sw_ft = np.sqrt(np.maximum(sigma2_w[ift], eps))
+        drift[ift] = (2.0 * sw_ft * dsigwdz[ift]
+                      + sigma2_w[ift] * drho_dz_ft
                       / np.maximum(rho_k_ft, eps)).astype(np.float32)
 
     return drift
