@@ -130,6 +130,149 @@ def create_footprint_dataset(footprint_grid, release_time):
     return ds
 
 
+def _interpolate_met_to_particle_locations(
+    spatial_interp,
+    spatial_cache,
+    current_lats,
+    current_lons,
+    z_current,
+    u_3d,
+    v_3d,
+    omega_3d,
+    T_3d,
+    height_3d,
+    PL_3d,
+    pblh_xy,
+    ustar_xy,
+    Ts_xy,
+    heatflux_xy,
+    surface_roughness_xy,
+):
+    """Sample met fields at particle positions for nearest or bilinear modes."""
+    if spatial_interp == 'bilinear':
+        # ===== BILINEAR INTERPOLATION WITH VERTICAL LOG-LINEAR =====
+        # First interpolate vertically (log linearly - "pressure space"), then horizontally
+        lat_idx0, lat_idx1, lat_weight = get_bilinear_indices_and_weights(
+            current_lats, spatial_cache['lat_coords'],
+            spatial_cache['lat_min'], spatial_cache['lat_max'], spatial_cache['nlat'])
+
+        lon_idx0, lon_idx1, lon_weight = get_bilinear_indices_and_weights(
+            current_lons, spatial_cache['lon_coords'],
+            spatial_cache['lon_min'], spatial_cache['lon_max'], spatial_cache['nlon'])
+
+        # Get all 4 corner indices and horizontal weights
+        y_corners = np.stack([lat_idx0, lat_idx0, lat_idx1, lat_idx1], axis=1)
+        x_corners = np.stack([lon_idx0, lon_idx1, lon_idx0, lon_idx1], axis=1)
+        h_weights = np.stack([
+            (1 - lon_weight) * (1 - lat_weight),
+            lon_weight * (1 - lat_weight),
+            (1 - lon_weight) * lat_weight,
+            lon_weight * lat_weight,
+        ], axis=1)
+
+        # Batch all 4 corners into single interpolation calls
+        n_particles_local = len(z_current)
+        n_corners = 4
+        x_corners_flat = x_corners.T.ravel()
+        y_corners_flat = y_corners.T.ravel()
+        z_corners_flat = np.tile(z_current, n_corners)
+
+        u_corners_flat, _ = interpolate_vertical_log_linear(
+            u_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+        v_corners_flat, _ = interpolate_vertical_log_linear(
+            v_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+        omega_corners_flat, _ = interpolate_vertical_log_linear(
+            omega_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+        T_corners_flat, _ = interpolate_vertical_log_linear(
+            T_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+        p_corners_flat, _ = interpolate_vertical_log_linear(
+            PL_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+
+        # Flat arrays are corner-major due to x_corners.T.ravel(); reshape then transpose.
+        u_corners = u_corners_flat.reshape((n_corners, n_particles_local)).T
+        v_corners = v_corners_flat.reshape((n_corners, n_particles_local)).T
+        omega_corners = omega_corners_flat.reshape((n_corners, n_particles_local)).T
+        T_corners = T_corners_flat.reshape((n_corners, n_particles_local)).T
+        p_corners = p_corners_flat.reshape((n_corners, n_particles_local)).T
+
+        u_vals_interp = np.sum(u_corners * h_weights, axis=1)
+        v_vals_interp = np.sum(v_corners * h_weights, axis=1)
+        omega_result = np.sum(omega_corners * h_weights, axis=1)
+        T_result = np.sum(T_corners * h_weights, axis=1)
+        p_particles = np.sum(p_corners * h_weights, axis=1)
+
+        # 2D surface fields use standard bilinear interpolation.
+        ustar_particles = bilinear_interpolate_2d(
+            ustar_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
+        heatflux_particles = bilinear_interpolate_2d(
+            heatflux_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
+        surface_roughness_particles = bilinear_interpolate_2d(
+            surface_roughness_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
+        T_surface = bilinear_interpolate_2d(
+            Ts_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
+        pblh_at_particles = bilinear_interpolate_2d(
+            pblh_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
+
+        # Use center indices for turbulence lookups requiring x,y grid positions.
+        y_indices = ((lat_idx0 + lat_idx1) / 2).astype(np.int32)
+        x_indices = ((lon_idx0 + lon_idx1) / 2).astype(np.int32)
+        height_agl_profiles = height_3d[:, y_indices, x_indices]
+        height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
+        lev_indices = np.argmin(height_diffs, axis=0)
+    else:
+        # ===== NEAREST-NEIGHBOUR INTERPOLATION =====
+        if spatial_cache['nlat'] > 1 and spatial_cache['nlon'] > 1:
+            lat0 = spatial_cache['lat_coords'][0]
+            lon0 = spatial_cache['lon_coords'][0]
+            dlat = spatial_cache['dlat']
+            dlon = spatial_cache['dlon']
+            lat_indices = np.rint((current_lats - lat0) / dlat).astype(np.int32)
+            lon_indices = np.rint((current_lons - lon0) / dlon).astype(np.int32)
+        else:
+            # Safe fallback for degenerate/single-point dimensions.
+            lat_indices = np.searchsorted(spatial_cache['lat_coords'], current_lats).astype(np.int32)
+            lon_indices = np.searchsorted(spatial_cache['lon_coords'], current_lons).astype(np.int32)
+
+        lat_indices = np.clip(lat_indices, 0, spatial_cache['nlat'] - 1)
+        lon_indices = np.clip(lon_indices, 0, spatial_cache['nlon'] - 1)
+        y_indices = lat_indices
+        x_indices = lon_indices
+
+        # Extract 2D surface fields directly at nearest indices.
+        ustar_particles = ustar_xy[y_indices, x_indices]
+        heatflux_particles = heatflux_xy[y_indices, x_indices]
+        surface_roughness_particles = surface_roughness_xy[y_indices, x_indices]
+        T_surface = Ts_xy[y_indices, x_indices]
+        pblh_at_particles = pblh_xy[y_indices, x_indices]
+
+        # Extract 3D fields at nearest vertical level.
+        height_agl_profiles = height_3d[:, y_indices, x_indices]
+        height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
+        lev_indices = np.argmin(height_diffs, axis=0)
+
+        p_particles = PL_3d[lev_indices, y_indices, x_indices]
+        u_vals_interp = u_3d[lev_indices, y_indices, x_indices]
+        v_vals_interp = v_3d[lev_indices, y_indices, x_indices]
+        omega_result = omega_3d[lev_indices, y_indices, x_indices]
+        T_result = T_3d[lev_indices, y_indices, x_indices]
+
+    return (
+        x_indices,
+        y_indices,
+        lev_indices,
+        p_particles,
+        u_vals_interp,
+        v_vals_interp,
+        omega_result,
+        T_result,
+        ustar_particles,
+        heatflux_particles,
+        surface_roughness_particles,
+        T_surface,
+        pblh_at_particles,
+    )
+
+
 def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100, 
                       footprint_bounds=None, resolution_x=0.1, resolution_y=0.1,
                       ztop=15000.0,
@@ -326,7 +469,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                 if met_interval_s > 0:
                     tau_meso = 0.5 * met_interval_s
         
-        # Create spatial cache once (grid geometry does not change with time)
+        # Create spatial cache once (asses met grid does not change with time)
         if spatial_cache is None:
             lat2d = met_cache.coordinate_cache['lat2d']
             lon2d = met_cache.coordinate_cache['lon2d']
@@ -335,142 +478,41 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         else:
             lat2d = met_cache.coordinate_cache['lat2d']
         
-        # Get wind data at particle locations
-        u_vals = u_3d
-        v_vals = v_3d
-        omega_vals = omega_3d
-        T_vals = T_3d
         height_vals = height_3d
-        press_vals = PL_3d
         rho_vals = rho_3d
-        ustar_vals = ustar_xy
-        Ts_vals = Ts_xy
-        heatflux_vals = heatflux_xy
-        surface_roughness_vals = sourfaceroughness_xy
-        
-        if spatial_interp == 'bilinear':
-            # ===== BILINEAR INTERPOLATION WITH VERTICAL LOG-LINEAR =====
-            # Get indices and weights for bilinear interpolation
-            # First interpolate vertically (log linearly - "pressure space"), then horizontally            
-            lat_idx0, lat_idx1, lat_weight = get_bilinear_indices_and_weights(
-                current_lats, spatial_cache['lat_coords'],
-                spatial_cache['lat_min'], spatial_cache['lat_max'], spatial_cache['nlat'])
-            
-            lon_idx0, lon_idx1, lon_weight = get_bilinear_indices_and_weights(
-                current_lons, spatial_cache['lon_coords'],
-                spatial_cache['lon_min'], spatial_cache['lon_max'], spatial_cache['nlon'])
-            
-            # For vertical interpolation, weight each of the 4 horizontal corners
-            # then blend with horizontal weights
-            
-            # Get all 4 corner indices
-            y_corners = np.stack([lat_idx0, lat_idx0, lat_idx1, lat_idx1], axis=1)  # (n_particles, 4)
-            x_corners = np.stack([lon_idx0, lon_idx1, lon_idx0, lon_idx1], axis=1)  # (n_particles, 4)
-            h_weights = np.stack([
-                (1 - lon_weight) * (1 - lat_weight),  # Corner 00
-                lon_weight * (1 - lat_weight),         # Corner 01
-                (1 - lon_weight) * lat_weight,         # Corner 10
-                lon_weight * lat_weight                # Corner 11
-            ], axis=1)  # (n_particles, 4)
-            
-            # Optimization: Batch all 4 corners into single interpolation calls
-            # Instead of calling interpolate_vertical_log_linear 4 times per field,
-            # flatten all corner indices and z_particles, call once, then reshape
-            n_particles_domain = len(z_current)
-            n_corners = 4
-            
-            # Flatten corner indices: shape (4*n_particles,)
-            x_corners_flat = x_corners.T.ravel()  # (4, n) -> flat (4*n,)
-            y_corners_flat = y_corners.T.ravel()
-            z_corners_flat = np.tile(z_current, n_corners)  # Repeat z for each corner
-            
-            # Single interpolation call per field (4x fewer function calls!)
-            u_corners_flat, _ = interpolate_vertical_log_linear(u_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
-            v_corners_flat, _ = interpolate_vertical_log_linear(v_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
-            omega_corners_flat, _ = interpolate_vertical_log_linear(omega_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
-            T_corners_flat, _ = interpolate_vertical_log_linear(T_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
-            p_corners_flat, _ = interpolate_vertical_log_linear(press_vals, height_vals, z_corners_flat, x_corners_flat, y_corners_flat)
-            
-            # Reshape back to (n_particles, n_corners)
-            # Flat arrays are corner-major because of x_corners.T.ravel(), so reshape as
-            # (n_corners, n_particles) then transpose to recover per-particle corner grouping.
-            u_corners = u_corners_flat.reshape((n_corners, n_particles_domain)).T
-            v_corners = v_corners_flat.reshape((n_corners, n_particles_domain)).T
-            omega_corners = omega_corners_flat.reshape((n_corners, n_particles_domain)).T
-            T_corners = T_corners_flat.reshape((n_corners, n_particles_domain)).T
-            p_corners = p_corners_flat.reshape((n_corners, n_particles_domain)).T
-            
-            # Apply horizontal bilinear weights: (n_particles, 4) * (n_particles, 4) -> (n_particles,)
-            u_vals_interp = np.sum(u_corners * h_weights, axis=1)
-            v_vals_interp = np.sum(v_corners * h_weights, axis=1)
-            omega_result = np.sum(omega_corners * h_weights, axis=1)
-            T_result = np.sum(T_corners * h_weights, axis=1)
-            p_particles = np.sum(p_corners * h_weights, axis=1)
-            
-            # For 2D surface fields, use standard bilinear (no vertical dimension)
-            ustar_particles = bilinear_interpolate_2d(
-                ustar_vals, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
-            heatflux_particles = bilinear_interpolate_2d(
-                heatflux_vals, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
-            surface_roughness_particles = bilinear_interpolate_2d(
-                surface_roughness_vals, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
-            T_surface = bilinear_interpolate_2d(
-                Ts_vals, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
-            pblh_at_particles = bilinear_interpolate_2d(
-                pblh_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
-            
-            # For turbulence calculations that need grid indices, use center point
-            y_indices_center = ((lat_idx0 + lat_idx1) / 2).astype(np.int32)
-            x_indices_center = ((lon_idx0 + lon_idx1) / 2).astype(np.int32)
-            height_agl_profiles = height_vals[:, y_indices_center, x_indices_center]
-            height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
-            lev_indices = np.argmin(height_diffs, axis=0)
-            
-            # Use center indices for turbulence calculations that need x,y indices
-            y_indices = y_indices_center
-            x_indices = x_indices_center
-            
-        else:
-            # ===== NEAREST-NEIGHBOUR INTERPOLATION =====
-            # Fast path for regular grids: direct nearest index arithmetic
-            if spatial_cache['nlat'] > 1 and spatial_cache['nlon'] > 1:
-                lat0 = spatial_cache['lat_coords'][0]
-                lon0 = spatial_cache['lon_coords'][0]
-                dlat = spatial_cache['dlat']
-                dlon = spatial_cache['dlon']
-                lat_indices = np.rint((current_lats - lat0) / dlat).astype(np.int32)
-                lon_indices = np.rint((current_lons - lon0) / dlon).astype(np.int32)
-            else:
-                # Safe fallback for degenerate/single-point dimensions
-                lat_indices = np.searchsorted(spatial_cache['lat_coords'], current_lats).astype(np.int32)
-                lon_indices = np.searchsorted(spatial_cache['lon_coords'], current_lons).astype(np.int32)
 
-            # Clip to valid range
-            lat_indices = np.clip(lat_indices, 0, spatial_cache['nlat'] - 1)
-            lon_indices = np.clip(lon_indices, 0, spatial_cache['nlon'] - 1)
-            
-            # For indexing into arrays which are [y, x] format
-            y_indices = lat_indices
-            x_indices = lon_indices
-            
-            # Extract 2D surface fields (no vertical interpolation needed)
-            ustar_particles = ustar_vals[y_indices, x_indices]
-            heatflux_particles = heatflux_vals[y_indices, x_indices]
-            surface_roughness_particles = surface_roughness_vals[y_indices, x_indices]
-            T_surface = Ts_vals[y_indices, x_indices]
-            pblh_at_particles = pblh_xy[y_indices, x_indices]
-            
-            # Extract meteorological variables at particle locations
-            height_agl_profiles = height_vals[:, y_indices, x_indices]
-            height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
-            lev_indices = np.argmin(height_diffs, axis=0)
-            
-            # Extract 3D fields at particle levels
-            p_particles = press_vals[lev_indices, y_indices, x_indices]
-            u_vals_interp = u_vals[lev_indices, y_indices, x_indices]
-            v_vals_interp = v_vals[lev_indices, y_indices, x_indices]
-            omega_result = omega_vals[lev_indices, y_indices, x_indices]
-            T_result = T_vals[lev_indices, y_indices, x_indices]
+        (
+            x_indices,
+            y_indices,
+            lev_indices,
+            p_particles,
+            u_vals_interp,
+            v_vals_interp,
+            omega_result,
+            T_result,
+            ustar_particles,
+            heatflux_particles,
+            surface_roughness_particles,
+            T_surface,
+            pblh_at_particles,
+        ) = _interpolate_met_to_particle_locations(
+            spatial_interp=spatial_interp,
+            spatial_cache=spatial_cache,
+            current_lats=current_lats,
+            current_lons=current_lons,
+            z_current=z_current,
+            u_3d=u_3d,
+            v_3d=v_3d,
+            omega_3d=omega_3d,
+            T_3d=T_3d,
+            height_3d=height_3d,
+            PL_3d=PL_3d,
+            pblh_xy=pblh_xy,
+            ustar_xy=ustar_xy,
+            Ts_xy=Ts_xy,
+            heatflux_xy=heatflux_xy,
+            surface_roughness_xy=sourfaceroughness_xy,
+        )
             
 
         # Convert omega to w (Pa/s to m/s)
@@ -575,9 +617,7 @@ def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
         y_current = y_current + v_total * dt_step
         z_current = z_current + w_total * dt_step
         
-        # Reflect particles at the surface; top boundary is deliberately absorbing —
-        # particles exceeding ztop are removed below, since stratospheric transport
-        # operates on different timescales and is not represented by the met data.
+        # Reflect particles at the surface.
         z_current, w_turb_current = vertical_boundary_reflection(z_current, w_turb_current, ztop)
         
         # ===== Footprint calculation =====

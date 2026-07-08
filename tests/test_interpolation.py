@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from tulip.footprint import _interpolate_met_to_particle_locations
 from tulip.meteorology import MetDataCache
 from tulip.utils import (
     bilinear_interpolate_2d,
@@ -264,3 +265,177 @@ def test_bilinear_interpolation_constant_field_stays_constant():
     )
 
     assert np.allclose(out, 42.0)
+
+
+def test_interpolate_met_to_particle_locations_nearest_path():
+    spatial_cache = {
+        "lat_coords": np.array([0.0, 1.0]),
+        "lon_coords": np.array([0.0, 1.0]),
+        "lat_min": 0.0,
+        "lat_max": 1.0,
+        "lon_min": 0.0,
+        "lon_max": 1.0,
+        "nlat": 2,
+        "nlon": 2,
+        "dlat": 1.0,
+        "dlon": 1.0,
+    }
+
+    # level 0 is aloft, level 1 is near surface
+    height_3d = np.array([
+        [[1000.0, 1000.0], [1000.0, 1000.0]],
+        [[100.0, 100.0], [100.0, 100.0]],
+    ])
+
+    u_3d = np.array([
+        [[10.0, 11.0], [12.0, 13.0]],
+        [[20.0, 21.0], [22.0, 23.0]],
+    ])
+    v_3d = u_3d + 100.0
+    omega_3d = u_3d + 200.0
+    T_3d = u_3d + 300.0
+    PL_3d = u_3d + 90000.0
+
+    pblh_xy = np.array([[100.0, 200.0], [300.0, 400.0]])
+    ustar_xy = np.array([[1.0, 2.0], [3.0, 4.0]])
+    Ts_xy = np.array([[280.0, 281.0], [282.0, 283.0]])
+    heatflux_xy = np.array([[5.0, 6.0], [7.0, 8.0]])
+    surface_roughness_xy = np.array([[0.1, 0.2], [0.3, 0.4]])
+
+    current_lats = np.array([0.1, 0.9])
+    current_lons = np.array([0.1, 0.9])
+    z_current = np.array([950.0, 150.0])
+
+    (
+        x_indices,
+        y_indices,
+        lev_indices,
+        p_particles,
+        u_vals_interp,
+        v_vals_interp,
+        omega_result,
+        T_result,
+        ustar_particles,
+        heatflux_particles,
+        surface_roughness_particles,
+        T_surface,
+        pblh_at_particles,
+    ) = _interpolate_met_to_particle_locations(
+        spatial_interp="nearest",
+        spatial_cache=spatial_cache,
+        current_lats=current_lats,
+        current_lons=current_lons,
+        z_current=z_current,
+        u_3d=u_3d,
+        v_3d=v_3d,
+        omega_3d=omega_3d,
+        T_3d=T_3d,
+        height_3d=height_3d,
+        PL_3d=PL_3d,
+        pblh_xy=pblh_xy,
+        ustar_xy=ustar_xy,
+        Ts_xy=Ts_xy,
+        heatflux_xy=heatflux_xy,
+        surface_roughness_xy=surface_roughness_xy,
+    )
+
+    assert np.array_equal(y_indices, np.array([0, 1]))
+    assert np.array_equal(x_indices, np.array([0, 1]))
+    assert np.array_equal(lev_indices, np.array([0, 1]))
+    assert np.allclose(u_vals_interp, np.array([10.0, 23.0]))
+    assert np.allclose(v_vals_interp, np.array([110.0, 123.0]))
+    assert np.allclose(omega_result, np.array([210.0, 223.0]))
+    assert np.allclose(T_result, np.array([310.0, 323.0]))
+    assert np.allclose(p_particles, np.array([90010.0, 90023.0]))
+    assert np.allclose(ustar_particles, np.array([1.0, 4.0]))
+    assert np.allclose(heatflux_particles, np.array([5.0, 8.0]))
+    assert np.allclose(surface_roughness_particles, np.array([0.1, 0.4]))
+    assert np.allclose(T_surface, np.array([280.0, 283.0]))
+    assert np.allclose(pblh_at_particles, np.array([100.0, 400.0]))
+
+
+def test_interpolate_met_to_particle_locations_bilinear_path():
+    spatial_cache = {
+        "lat_coords": np.array([0.0, 1.0]),
+        "lon_coords": np.array([0.0, 1.0]),
+        "lat_min": 0.0,
+        "lat_max": 1.0,
+        "lon_min": 0.0,
+        "lon_max": 1.0,
+        "nlat": 2,
+        "nlon": 2,
+        "dlat": 1.0,
+        "dlon": 1.0,
+    }
+
+    height_3d = np.array([
+        [[1000.0, 1000.0], [1000.0, 1000.0]],
+        [[100.0, 100.0], [100.0, 100.0]],
+    ])
+
+    # Use values on the near-surface level with a known linear plane in lat/lon.
+    u_3d = np.array([
+        [[0.0, 10.0], [20.0, 30.0]],
+        [[100.0, 110.0], [120.0, 130.0]],
+    ])
+    v_3d = u_3d + 1.0
+    omega_3d = u_3d + 2.0
+    T_3d = u_3d + 3.0
+    PL_3d = u_3d + 90000.0
+
+    ustar_xy = np.array([[1.0, 2.0], [3.0, 4.0]])
+    heatflux_xy = np.array([[10.0, 20.0], [30.0, 40.0]])
+    surface_roughness_xy = np.array([[0.1, 0.2], [0.3, 0.4]])
+    Ts_xy = np.array([[280.0, 282.0], [284.0, 286.0]])
+    pblh_xy = np.array([[100.0, 200.0], [300.0, 400.0]])
+
+    current_lats = np.array([0.25])
+    current_lons = np.array([0.75])
+    z_current = np.array([100.0])
+
+    (
+        x_indices,
+        y_indices,
+        lev_indices,
+        p_particles,
+        u_vals_interp,
+        v_vals_interp,
+        omega_result,
+        T_result,
+        ustar_particles,
+        heatflux_particles,
+        surface_roughness_particles,
+        T_surface,
+        pblh_at_particles,
+    ) = _interpolate_met_to_particle_locations(
+        spatial_interp="bilinear",
+        spatial_cache=spatial_cache,
+        current_lats=current_lats,
+        current_lons=current_lons,
+        z_current=z_current,
+        u_3d=u_3d,
+        v_3d=v_3d,
+        omega_3d=omega_3d,
+        T_3d=T_3d,
+        height_3d=height_3d,
+        PL_3d=PL_3d,
+        pblh_xy=pblh_xy,
+        ustar_xy=ustar_xy,
+        Ts_xy=Ts_xy,
+        heatflux_xy=heatflux_xy,
+        surface_roughness_xy=surface_roughness_xy,
+    )
+
+    assert np.array_equal(y_indices, np.array([0]))
+    assert np.array_equal(x_indices, np.array([0]))
+    assert np.array_equal(lev_indices, np.array([1]))
+    assert u_vals_interp[0] == pytest.approx(112.5)
+    assert v_vals_interp[0] == pytest.approx(113.5)
+    assert omega_result[0] == pytest.approx(114.5)
+    assert T_result[0] == pytest.approx(115.5)
+    assert p_particles[0] == pytest.approx(90112.5)
+    assert ustar_particles[0] == pytest.approx(2.25)
+    assert heatflux_particles[0] == pytest.approx(22.5)
+    assert surface_roughness_particles[0] == pytest.approx(0.225)
+    assert T_surface[0] == pytest.approx(282.5)
+    assert pblh_at_particles[0] == pytest.approx(225.0)
