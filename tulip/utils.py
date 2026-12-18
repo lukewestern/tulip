@@ -1,6 +1,7 @@
 """Utility functions for coordinate transformations and data handling."""
 
 import numpy as np
+from ._accelerated import vertical_counts_3d, vertical_counts_2d, nearest_levels
 
 
 def degrees_to_metres(lons, lats, ref_lat=None, R=6371000):
@@ -102,31 +103,30 @@ def get_bilinear_indices_and_weights(values, coords, coord_min, coord_max, n_coo
         weights: (n_particles,) interpolation weights (0=use idx0, 1=use idx1)
     """
     n_particles = len(values)
-    
-    # Find bracketing indices using searchsorted (O(log n) lookup)
-    idx1 = np.searchsorted(coords, values, side='right')
-    
-    # Clip to valid range [1, n_coords-1]
-    # idx1=0 means value < coords[0] (extrapolate from first two points)
-    # idx1=n_coords means value > coords[-1] (extrapolate from last two points)
-    idx1 = np.clip(idx1, 1, n_coords - 1)
-    idx0 = idx1 - 1
-    
-    # Compute interpolation weights
-    # weight = (value - coord0) / (coord1 - coord0)
+
+    if n_coords == 1:
+        indices = np.zeros(n_particles, dtype=np.int32)
+        return indices, indices.copy(), np.zeros(n_particles)
+
+    if n_coords > 1 and coords[1] < coords[0]:
+        ascending_coords = coords[::-1]
+        asc_idx1 = np.searchsorted(ascending_coords, values, side='right')
+        asc_idx1 = np.clip(asc_idx1, 1, n_coords - 1)
+        asc_idx0 = asc_idx1 - 1
+        idx0 = n_coords - 1 - asc_idx1
+        idx1 = n_coords - 1 - asc_idx0
+    else:
+        idx1 = np.searchsorted(coords, values, side='right')
+        idx1 = np.clip(idx1, 1, n_coords - 1)
+        idx0 = idx1 - 1
+
     coord0 = coords[idx0]
     coord1 = coords[idx1]
-    dcoord = coord1 - coord0
-    
-    # Avoid division by zero (shouldn't happen with regular grid, but be safe)
-    dcoord = np.where(dcoord == 0, 1.0, dcoord)
-    
+    dcoord = np.where(coord1 == coord0, 1.0, coord1 - coord0)
     weights = (values - coord0) / dcoord
-    
-        # Clip weights to [0, 1]: boundary particles snap to the nearest edge cell (no extrapolation)
     weights = np.clip(weights, 0.0, 1.0)
-    
-    return idx0.astype(np.int32), idx1.astype(np.int32), weights.astype(np.float32)
+
+    return idx0.astype(np.int32), idx1.astype(np.int32), weights
 
 
 def bilinear_interpolate_2d(field_2d, lat_idx0, lat_idx1, lon_idx0, lon_idx1, 
@@ -197,9 +197,86 @@ def bilinear_interpolate_3d(field_3d, lev_idx, lat_idx0, lat_idx1, lon_idx0, lon
     return result
 
 
+def _vertical_brackets(heights, z, indices, include_equal=False):
+    """Bracket monotonic columns without gathering a level-by-particle array.
+
+    ``indices`` selects the nonvertical dimensions. Small batches use a
+    column scan; larger batches use a vectorized binary search.
+    """
+    nlev = heights.shape[0]
+    ascending = heights[(-1, *indices)] > heights[(0, *indices)]
+    if vertical_counts_3d is not None:
+        if heights.ndim == 3:
+            count, ascending = vertical_counts_3d(heights, z, *indices, include_equal)
+        else:
+            count, ascending = vertical_counts_2d(heights, z, indices[0], include_equal)
+    elif len(z) < 128:
+        profiles = heights[(slice(None), *indices)]
+        before = np.where(ascending[None, :], profiles < z, profiles > z)
+        if include_equal:
+            before |= profiles == z
+        count = np.sum(before, axis=0)
+    else:
+        left = np.zeros(len(z), dtype=np.intp)
+        right = np.full(len(z), nlev, dtype=np.intp)
+        for _ in range(nlev.bit_length()):
+            active = left < right
+            mid = (left + right) // 2
+            value = heights[(np.minimum(mid, nlev - 1), *indices)]
+            before = np.where(ascending, value < z, value > z)
+            if include_equal:
+                before |= value == z
+            left = np.where(active & before, mid + 1, left)
+            right = np.where(active & ~before, mid, right)
+        count = left
+    first = np.clip(count - 1, 0, max(nlev - 2, 0))
+    second = np.minimum(first + 1, nlev - 1)
+    return first, second, ascending, count
+
+
+def nearest_vertical_indices(height_3d, z_particles, x_indices, y_indices):
+    """Nearest native level, preserving the first-index tie convention."""
+    if nearest_levels is not None:
+        return nearest_levels(height_3d, z_particles, y_indices, x_indices)
+    indices = (y_indices, x_indices)
+    first, second, _, _ = _vertical_brackets(height_3d, z_particles, indices)
+    dfirst = np.abs(height_3d[(first, *indices)] - z_particles)
+    dsecond = np.abs(height_3d[(second, *indices)] - z_particles)
+    return np.where(dfirst <= dsecond, first, second)
+
+
+def vertical_log_linear_weights(height_3d, z_particles, x_indices, y_indices):
+    """Reusable native-level indices and log-height interpolation weights."""
+    first, second, ascending, count = _vertical_brackets(
+        height_3d, z_particles, (y_indices, x_indices))
+    nlev = height_3d.shape[0]
+    above_top = np.where(ascending, count == nlev, count == 0)
+    top = np.where(ascending, nlev - 1, 0)
+    first = np.where(above_top, top, first)
+    second = np.where(above_top, top, second)
+    below = np.where(ascending, first, second).astype(np.int32)
+    above = np.where(ascending, second, first).astype(np.int32)
+    height_below = height_3d[below, y_indices, x_indices]
+    height_above = height_3d[above, y_indices, x_indices]
+    log_below = np.log(np.maximum(height_below, 1.0))
+    log_above = np.log(np.maximum(height_above, 1.0))
+    weights = np.where(
+        below == above, 0.,
+        (np.log(np.maximum(z_particles, 1.0)) - log_below)
+        / np.maximum(log_above - log_below, 1e-10))
+    return below, above, np.clip(weights, -2., 2.)
+
+
+def apply_vertical_weights(field_3d, x_indices, y_indices, lookup):
+    """Sample a field using a previously calculated vertical lookup."""
+    below, above, weights = lookup
+    return (field_3d[below, y_indices, x_indices] * (1. - weights)
+            + field_3d[above, y_indices, x_indices] * weights)
+
+
 def interpolate_vertical_log_linear(field_3d, height_3d, z_particles, x_indices, y_indices):
     """
-    Proper log-linear vertical interpolation in height coordinates.
+    Log-linear vertical interpolation in monotonic height coordinates.
     
     CRITICAL: MERRA-2 has DECREASING heights with increasing index:
     - Index 0 (lev=1) = TOP of atmosphere (high altitude, large height AGL)
@@ -216,72 +293,35 @@ def interpolate_vertical_log_linear(field_3d, height_3d, z_particles, x_indices,
         interpolated_values: (n_particles,) interpolated field values
         lev_indices: (n_particles,) indices of lower bracketing level
     """
-    n_particles = len(z_particles)
-    n_lev = field_3d.shape[0]
-    
-    # Extract height profiles at each particle's horizontal location
-    height_profiles = height_3d[:, y_indices, x_indices]  # (n_lev, n_particles)
-    
-    # CRITICAL: Heights DECREASE with index in MERRA-2
-    # We need to find levels that bracket the particle height
-    # Since heights decrease, we search in reverse order
-    
-    lev_below = np.zeros(n_particles, dtype=np.int32)  # Lower height (higher index)
-    lev_above = np.zeros(n_particles, dtype=np.int32)  # Higher height (lower index)
-    
-    for i in range(n_particles):
-        h_profile = height_profiles[:, i]  # Heights DECREASE with index
-        z_p = z_particles[i]
-        
-        # Find levels that bracket particle height
-        # Since heights decrease: we want h[above] > z_p > h[below]
-        # where above has lower index, below has higher index
-        
-        # Find first level where height < particle height (higher index = lower height)
-        idx_below = np.searchsorted(-h_profile, -z_p)  # Negative for descending search
-        
-        if idx_below == 0:
-            # Particle above highest level (above TOA) - use first level
-            lev_above[i] = 0
-            lev_below[i] = 0
-        elif idx_below >= n_lev:
-            # Particle below lowest level (below surface) - EXTRAPOLATE from two lowest levels
-            # Use log-linear extrapolation from levels n_lev-2 and n_lev-1
-            lev_above[i] = n_lev - 2  # Second-lowest level (higher height)
-            lev_below[i] = n_lev - 1  # Lowest level (lower height)
-        else:
-            # Particle between levels - interpolate
-            lev_above[i] = idx_below - 1  # Higher height (lower index)
-            lev_below[i] = idx_below      # Lower height (higher index)
-    
-    # Get values and heights at bracketing levels
-    particle_range = np.arange(n_particles)
-    field_below = field_3d[lev_below, y_indices, x_indices]
-    field_above = field_3d[lev_above, y_indices, x_indices]
-    height_below = height_profiles[lev_below, particle_range]
-    height_above = height_profiles[lev_above, particle_range]
-    
-    # Linear interpolation in log-height space (more accurate for atmosphere)
-    # Avoid log(0) by using max(height, 1m)
-    z_safe = np.maximum(z_particles, 1.0)
-    h_below_safe = np.maximum(height_below, 1.0)
-    h_above_safe = np.maximum(height_above, 1.0)
-    
-    # Where levels are the same (extrapolation case), use that value
-    same_level = (lev_below == lev_above)
-    
-    weights = np.where(
-        same_level,
-        0.0,  # Use lower level value
-        (np.log(z_safe) - np.log(h_below_safe)) / 
-        np.maximum(np.log(h_above_safe) - np.log(h_below_safe), 1e-10)
-    )
-    
-    # Allow extrapolation for particles below lowest level (negative weights) or above highest (weights > 1)
-    # Only clip extreme values for numerical safety
-    weights = np.clip(weights, -2.0, 2.0)  # Allow reasonable extrapolation
-    
-    # Interpolate
-    interpolated = field_below * (1.0 - weights) + field_above * weights
-    
-    return interpolated, lev_below
+    lookup = vertical_log_linear_weights(height_3d, z_particles, x_indices, y_indices)
+    return apply_vertical_weights(field_3d, x_indices, y_indices, lookup), lookup[0]
+
+
+def advect_spherical(lons, lats, east_displacement, north_displacement, R=6371000.):
+    """Move local east/north displacements on a sphere using midpoint latitude.
+
+    Longitude is kept unwrapped for regional domains. A domain containing a
+    pole requires a different coordinate chart and is rejected by the runner.
+    """
+    lat_new = np.asarray(lats) + np.rad2deg(np.asarray(north_displacement) / R)
+    mid_lat = 0.5 * (np.asarray(lats) + lat_new)
+    cosine = np.cos(np.deg2rad(mid_lat))
+    if np.any(np.abs(cosine) < 1e-8) or np.any(np.abs(lat_new) >= 90.):
+        raise ValueError("Particle crossed a geographic pole; use a domain away from the poles")
+    lon_new = np.asarray(lons) + np.rad2deg(np.asarray(east_displacement) / (R * cosine))
+    return lon_new, lat_new
+
+
+def horizontal_gradients(field, lat_coords, lon_coords, R=6371000.):
+    """East/north spatial derivatives per metre on a regular geographic grid."""
+    field = np.asarray(field, dtype=float)
+    lat, lon = np.deg2rad(lat_coords), np.deg2rad(lon_coords)
+    if len(lon) > 1:
+        dx = np.gradient(field, lon, axis=-1) / (R * np.cos(lat)[:, None])
+    else:
+        dx = np.zeros_like(field)
+    if len(lat) > 1:
+        dy = np.gradient(field, lat, axis=-2) / R
+    else:
+        dy = np.zeros_like(field)
+    return dx, dy

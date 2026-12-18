@@ -31,6 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+speed = ["numba>=0.57"]
 dev = [
     "pytest>=6.0",
     "pytest-cov",

@@ -2,25 +2,28 @@
 
 import numpy as np
 import xarray as xr
+from ._met_fields import IndexedField
+from ._accelerated import accumulate_segments, advance_particles, finish_particles
 
 from .meteorology import MetDataCache
 from .turbulence import (
     calculate_turbulence_at_particles,
-    calculate_mesoscale_turbulence,
-    calculate_drift_correction_hanna
+    calculate_drift_correction_hanna,
+    integrate_ornstein_uhlenbeck,
 )
 from .transport import (
     pbl_boundary_interaction,
     vertical_boundary_reflection
 )
 from .utils import (
-    degrees_to_metres,
-    metres_to_degrees,
     create_spatial_lookup_cache,
     get_bilinear_indices_and_weights,
     bilinear_interpolate_2d,
-    interpolate_vertical_log_linear
+    nearest_vertical_indices,
+    vertical_log_linear_weights,
+    apply_vertical_weights,
 )
+from .utils import advect_spherical
 
 
 class FootprintGrid:
@@ -55,18 +58,79 @@ class FootprintGrid:
             weights = np.ones(len(lats))
             
         # Efficient grid index calculation (avoids np.digitize for performance)
-        lat_indices = ((lats - self.lat_min) / self.resolution_y).astype(np.int32)
-        lon_indices = ((lons - self.lon_min) / self.resolution_x).astype(np.int32)
+        lat_indices = np.floor((lats - self.lat_min) / self.resolution_y).astype(np.int32)
+        lon_indices = np.floor((lons - self.lon_min) / self.resolution_x).astype(np.int32)
         
         # Clip to valid ranges
         valid = (lat_indices >= 0) & (lat_indices < len(self.lat_centers)) & \
-        (lon_indices >= 0) & (lon_indices < len(self.lon_centers))
+        (lon_indices >= 0) & (lon_indices < len(self.lon_centers)) & \
+        (lats >= self.lat_min) & (lats <= self.lat_max) & \
+        (lons >= self.lon_min) & (lons <= self.lon_max)
         lat_indices = lat_indices[valid]
         lon_indices = lon_indices[valid]
         weights = weights[valid]
         
         # Accumulate weights into grid
         np.add.at(self.footprint, (lat_indices, lon_indices), weights)
+
+    def add_segment(self, lat0, lon0, z0, lat1, lon1, z1, weights,
+                    layer_height, ztop=np.inf):
+        """Integrate residence along straight segments, split at cell edges.
+
+        ``weights`` is the contribution for a full segment spent in the source
+        layer. Segments end at their first domain/top exit; returned fractions
+        locate that exit. Inputs must already be reflected at the ground.
+        """
+        lat0, lon0, z0, lat1, lon1, z1, weights = np.broadcast_arrays(
+            *[np.atleast_1d(np.asarray(a, float)) for a in
+              (lat0, lon0, z0, lat1, lon1, z1, weights)])
+        if accumulate_segments is not None:
+            return accumulate_segments(
+                self.footprint, lat0, lon0, z0, lat1, lon1, z1, weights,
+                layer_height, ztop, self.lat_min, self.lat_max, self.lon_min, self.lon_max,
+                self.resolution_y, self.resolution_x)
+        dlats, dlons, dz = lat1 - lat0, lon1 - lon0, z1 - z0
+        exit_fraction = np.ones_like(z0)
+        for start, delta, lower, upper in (
+            (lat0, dlats, self.lat_min, self.lat_max),
+            (lon0, dlons, self.lon_min, self.lon_max),
+            (z0, dz, 0., ztop),
+        ):
+            exit_fraction = np.where((start < lower) | (start > upper), 0., exit_fraction)
+            moving = delta != 0.
+            boundary = np.where(delta > 0., upper, lower)
+            crossing = np.divide(boundary - start, delta,
+                                 out=np.full_like(delta, np.inf), where=moving)
+            exit_fraction = np.minimum(exit_fraction, np.maximum(crossing, 0.))
+        enter, leave = np.zeros_like(z0), exit_fraction.copy()
+        layer_cross = np.divide(layer_height - z0, dz, out=np.zeros_like(dz), where=dz != 0.)
+        enter = np.where(dz < 0., np.maximum(enter, layer_cross), enter)
+        leave = np.where(dz > 0., np.minimum(leave, layer_cross), leave)
+        leave = np.where((dz == 0.) & (z0 > layer_height), 0., leave)
+        enter, leave = np.maximum(enter, 0.), np.maximum(leave, 0.)
+        active = np.flatnonzero(enter < leave)
+        # Each iteration advances to the next longitude/latitude cell edge.
+        while active.size:
+            a = active
+            probe = enter[a] + np.minimum(1e-8, (leave[a] - enter[a]) / 2.)
+            probe_lat = lat0[a] + dlats[a] * probe
+            probe_lon = lon0[a] + dlons[a] * probe
+            probe_lat = np.nextafter(probe_lat, np.where(dlats[a] < 0., -np.inf, np.inf))
+            probe_lon = np.nextafter(probe_lon, np.where(dlons[a] < 0., -np.inf, np.inf))
+            yy = np.floor((probe_lat - self.lat_min) / self.resolution_y).astype(int)
+            xx = np.floor((probe_lon - self.lon_min) / self.resolution_x).astype(int)
+            yy = np.clip(yy, 0, len(self.lat_centers) - 1)
+            xx = np.clip(xx, 0, len(self.lon_centers) - 1)
+            edge_y = self.lat_min + (yy + (dlats[a] >= 0.)) * self.resolution_y
+            edge_x = self.lon_min + (xx + (dlons[a] >= 0.)) * self.resolution_x
+            ty = np.divide(edge_y - lat0[a], dlats[a], out=np.full(a.size, np.inf), where=dlats[a] != 0.)
+            tx = np.divide(edge_x - lon0[a], dlons[a], out=np.full(a.size, np.inf), where=dlons[a] != 0.)
+            end = np.minimum(leave[a], np.minimum(tx, ty))
+            end = np.maximum(end, np.minimum(leave[a], enter[a] + 1e-12))
+            np.add.at(self.footprint, (yy, xx), weights[a] * (end - enter[a]))
+            enter[a] = end
+            active = a[enter[a] < leave[a]]
+        return exit_fraction
 
 
 def create_footprint_dataset(footprint_grid, release_time):
@@ -81,8 +145,7 @@ def create_footprint_dataset(footprint_grid, release_time):
         xr.Dataset with dimensions (time, latitude, longitude)
     """
     # Convert time to datetime64 if string
-    if isinstance(release_time, str):
-        release_time = np.datetime64(release_time)
+    release_time = np.datetime64(release_time, 'ns')
 
     # Create dataset with coordinates
     ds = xr.Dataset(
@@ -147,11 +210,12 @@ def _interpolate_met_to_particle_locations(
     Ts_xy,
     heatflux_xy,
     surface_roughness_xy,
+    vertical_velocity=False,
 ):
     """Sample met fields at particle positions for nearest or bilinear modes."""
     if spatial_interp == 'bilinear':
         # ===== BILINEAR INTERPOLATION WITH VERTICAL LOG-LINEAR =====
-        # First interpolate vertically (log linearly - "pressure space"), then horizontally
+        # Interpolate vertically in log height, then horizontally.
         lat_idx0, lat_idx1, lat_weight = get_bilinear_indices_and_weights(
             current_lats, spatial_cache['lat_coords'],
             spatial_cache['lat_min'], spatial_cache['lat_max'], spatial_cache['nlat'])
@@ -177,16 +241,21 @@ def _interpolate_met_to_particle_locations(
         y_corners_flat = y_corners.T.ravel()
         z_corners_flat = np.tile(z_current, n_corners)
 
-        u_corners_flat, _ = interpolate_vertical_log_linear(
-            u_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
-        v_corners_flat, _ = interpolate_vertical_log_linear(
-            v_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
-        omega_corners_flat, _ = interpolate_vertical_log_linear(
-            omega_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
-        T_corners_flat, _ = interpolate_vertical_log_linear(
-            T_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
-        p_corners_flat, _ = interpolate_vertical_log_linear(
-            PL_3d, height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+        # The five fields share the same height brackets and weights.
+        vertical_lookup = vertical_log_linear_weights(
+            height_3d, z_corners_flat, x_corners_flat, y_corners_flat)
+        u_corners_flat, v_corners_flat, omega_corners_flat, T_corners_flat, p_corners_flat = (
+            apply_vertical_weights(field, x_corners_flat, y_corners_flat, vertical_lookup)
+            for field in (u_3d, v_3d, omega_3d, T_3d, PL_3d))
+        if vertical_velocity:
+            lowest = spatial_cache.get('lowest_level_indices')
+            if lowest is None:
+                lowest = np.argmin(height_3d, axis=0)
+            low = lowest[y_corners_flat, x_corners_flat]
+            low_z = height_3d[low, y_corners_flat, x_corners_flat]
+            low_w = omega_3d[low, y_corners_flat, x_corners_flat]
+            fraction = np.divide(z_corners_flat, low_z, out=np.ones_like(low_z), where=low_z > 0.)
+            omega_corners_flat = np.where(z_corners_flat < low_z, low_w * np.clip(fraction, 0., 1.), omega_corners_flat)
 
         # Flat arrays are corner-major due to x_corners.T.ravel(); reshape then transpose.
         u_corners = u_corners_flat.reshape((n_corners, n_particles_local)).T
@@ -213,12 +282,10 @@ def _interpolate_met_to_particle_locations(
         pblh_at_particles = bilinear_interpolate_2d(
             pblh_xy, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_weight, lon_weight)
 
-        # Use center indices for turbulence lookups requiring x,y grid positions.
-        y_indices = ((lat_idx0 + lat_idx1) / 2).astype(np.int32)
-        x_indices = ((lon_idx0 + lon_idx1) / 2).astype(np.int32)
-        height_agl_profiles = height_3d[:, y_indices, x_indices]
-        height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
-        lev_indices = np.argmin(height_diffs, axis=0)
+        # Auxiliary column lookups use the closest corner.
+        y_indices = np.where(lat_weight <= 0.5, lat_idx0, lat_idx1)
+        x_indices = np.where(lon_weight <= 0.5, lon_idx0, lon_idx1)
+        lev_indices = nearest_vertical_indices(height_3d, z_current, x_indices, y_indices)
     else:
         # ===== NEAREST-NEIGHBOUR INTERPOLATION =====
         if spatial_cache['nlat'] > 1 and spatial_cache['nlon'] > 1:
@@ -246,14 +313,21 @@ def _interpolate_met_to_particle_locations(
         pblh_at_particles = pblh_xy[y_indices, x_indices]
 
         # Extract 3D fields at nearest vertical level.
-        height_agl_profiles = height_3d[:, y_indices, x_indices]
-        height_diffs = np.abs(height_agl_profiles - z_current[np.newaxis, :])
-        lev_indices = np.argmin(height_diffs, axis=0)
+        lev_indices = nearest_vertical_indices(height_3d, z_current, x_indices, y_indices)
 
         p_particles = PL_3d[lev_indices, y_indices, x_indices]
         u_vals_interp = u_3d[lev_indices, y_indices, x_indices]
         v_vals_interp = v_3d[lev_indices, y_indices, x_indices]
         omega_result = omega_3d[lev_indices, y_indices, x_indices]
+        if vertical_velocity:
+            lowest = spatial_cache.get('lowest_level_indices')
+            if lowest is None:
+                lowest = np.argmin(height_3d, axis=0)
+            low = lowest[y_indices, x_indices]
+            low_z = height_3d[low, y_indices, x_indices]
+            low_w = omega_3d[low, y_indices, x_indices]
+            fraction = np.divide(z_current, low_z, out=np.ones_like(low_z), where=low_z > 0.)
+            omega_result = np.where(z_current < low_z, low_w * np.clip(fraction, 0., 1.), omega_result)
         T_result = T_3d[lev_indices, y_indices, x_indices]
 
     return (
@@ -273,438 +347,256 @@ def _interpolate_met_to_particle_locations(
     )
 
 
-def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100, 
+def _record_reflected_segment(grid, start, end, seconds, weight_rate, alive, layer, ztop):
+    """Record a linear path with a possible elastic ground reflection."""
+    lat0, lon0, raw_z0 = start
+    lat1, lon1, raw_z1 = end
+    dz = raw_z1 - raw_z0
+    bounce = raw_z0 * raw_z1 < 0.
+    if not np.any(bounce):
+        selected = np.flatnonzero(alive & (seconds > 0.))
+        if selected.size:
+            exit_fraction = grid.add_segment(
+                lat0[selected], lon0[selected], np.abs(raw_z0[selected]),
+                lat1[selected], lon1[selected], np.abs(raw_z1[selected]),
+                weight_rate[selected] * seconds[selected], layer, ztop)
+            alive[selected] &= exit_fraction >= 1.
+        return
+    fraction = np.ones_like(raw_z0)
+    np.divide(-raw_z0, dz, out=fraction, where=bounce)
+    lat_b = lat0 + fraction * (lat1 - lat0)
+    lon_b = lon0 + fraction * (lon1 - lon0)
+    z_b = np.where(bounce, 0., np.abs(raw_z1))
+    for a, b, length in (
+        ((lat0, lon0, np.abs(raw_z0)), (lat_b, lon_b, z_b), seconds * fraction),
+        ((lat_b, lon_b, z_b), (lat1, lon1, np.abs(raw_z1)), seconds * (1. - fraction)),
+    ):
+        selected = np.flatnonzero(alive & (length > 0.))
+        if selected.size:
+            exit_fraction = grid.add_segment(
+                *[q[selected] for q in (*a, *b)],
+                weight_rate[selected] * length[selected], layer, ztop)
+            alive[selected] &= exit_fraction >= 1.
+
+
+def run_lpdm_footprint(receptor_lon, receptor_lat, receptor_height=100,
                       footprint_bounds=None, resolution_x=0.1, resolution_y=0.1,
-                      ztop=15000.0,
-                      start_time=None, duration_hours=None,
-                      n_particles=1000,
-                      met_dir="/home/lwestern/LPDM/",
-                      turbulence_scheme='hanna',
-                      met='merra2',
-                      dt=300,
-                      spatial_interp='nearest',
-                      fp_layer_height=100.0):
+                      ztop=15000.0, start_time=None, duration_hours=None,
+                      n_particles=1000, met_dir="/home/lwestern/LPDM/",
+                      turbulence_scheme='hanna', met='merra2', dt=300,
+                      spatial_interp='nearest', fp_layer_height=100.0,
+                      max_substep=120.0):
+    """Calculate a backward source-receptor relationship for surface molar flux.
+
+    Receptor height, source-layer height, PBLH and ztop are metres AGL. Bounds
+    are ((lat_min, lat_max), (lon_min, lon_max)), with unwrapped longitude and
+    neither geographic pole included. Escaping particles are absorbed.
+
+    ``dt`` (seconds) is the maximum meteorology refresh interval. Statistics
+    are sampled at each interval's midpoint, with adaptive transport substeps
+    no longer than ``max_substep``. Shorter substeps resolve variance gradients,
+    near-boundary velocity changes, and shallow layers. OU displacement and
+    endpoint velocity are integrated jointly. Residence is split at source
+    layer, ground, PBL interface, grid-cell and domain crossings. Air density
+    for each contribution is frozen at its substep's starting location.
+
+    The model uses dry Gaussian turbulence, a fixed-interface PBL mapping
+    within each substep, and first-order operator splitting for mean vertical
+    advection. It does not parameterize subgrid deep convection. Convergence
+    with dt/max_substep and particle count must be checked for an application.
+
+    Returns a FootprintGrid in (mol/mol)/(mol/m²/s). The denominator is the
+    original released particle count, including particles that have exited.
     """
-    Calculate atmospheric footprint using backward LPDM
-    
-    Args:
-        receptor_lon: Receptor longitude (°E)
-        receptor_lat: Receptor latitude (°N)
-        receptor_height: Receptor height (magl)
-        footprint_bounds: ((lat_min,lat_max), (lon_min,lon_max)) or None for auto
-        resolution_x: Longitude resolution in degrees (default 0.1° ≈ 11 km)
-        resolution_y: Latitude resolution in degrees (default 0.1° ≈ 11 km)
-        ztop: Top height for particle transport (m, default 15000 m)
-        start_time: Start time for backward integration (str or datetime64), receptor time.
-                   REQUIRED - must be specified
-        duration_hours: Duration in hours for backward integration.
-                       Must specify 
-        n_particles: Number of particles to release (default: 1000)
-        turbulence_scheme: Turbulence parameterization ('hanna', 'default')
-                          - 'hanna': Uses Hanna (1982) equations with wind speed and stability
-                          - 'default': Uses some hardcoded constants (not recommended)
-        met: Meteorological data source ('merra2' or 'geosfp')
-        dt: Timestep in seconds (default: 300)
-        spatial_interp: Spatial interpolation method ('nearest' or 'bilinear')
-                       - 'nearest': Nearest-neighbor (fast, good for qualitative analysis)
-                       - 'bilinear': Bilinear interpolation (slower, more accurate)
-        fp_layer_height: Height in meters for footprint calculation (default: 100 m)        
-    
-    Returns:
-        FootprintGrid object with accumulated footprint in (mol/mol)/(mol/m2/s)
-        
-    Raises:
-        ValueError: If start_time is not specified or if duration_hours is not given
-
-    TO DO: 
-        Currently this only works in backwards mode. Need an option to run forward. 
-        This should only need changes in the set up and sign swapping.
-    """
-    # Physics constants (would be good to make a class)
-    g = 9.81 # gravity
-    R_gas = 287.05 # gas constant for dry air
-    mmair = 0.029  # kg/mol
-
-    # Handle time specification - require explicit parameters
-    if start_time is None:
-        raise ValueError("start_time must be specified (e.g., '2020-01-15T00:00')")
-    if duration_hours is None:
-        raise ValueError("duration_hours must be specified")
-    if duration_hours <= 0:
-        raise ValueError("duration_hours must be > 0")
-    if dt <= 0:
-        raise ValueError("dt must be > 0")
-    if n_particles <= 0:
-        raise ValueError("n_particles must be > 0")
-    if resolution_x <= 0 or resolution_y <= 0:
-        raise ValueError("resolution_x and resolution_y must be > 0")
-    if fp_layer_height <= 0:
-        raise ValueError("fp_layer_height must be > 0")
-    if ztop <= 0:
-        raise ValueError("ztop must be > 0")
-    # Convert start_time to datetime64
-    start_time = np.datetime64(start_time)
-    # Determine end_time
-    duration_seconds = int(np.round(duration_hours * 3600.0))
-    if duration_seconds <= 0:
-        raise ValueError("duration_hours is too small relative to second-level precision")
-    end_time = start_time - np.timedelta64(duration_seconds, 's')
-    # Validate time range
-    if start_time <= end_time:
-        raise ValueError("start_time must be later than end_time for backward integration")
-
-    # prefixes for met data
-    if met == "merra2":
-        wind_fn_prefix = "merra2/MERRA2_400.inst3_3d_asm_Nv."
-        pblh_fn_prefix = "merra2/MERRA2_400.tavg1_2d_flx_Nx."
-    elif met == "geosfp":
-        wind_fn_prefix = "geosfp/GEOS.fp.asm.inst3_3d_asm_Nv."
-        pblh_fn_prefix = "geosfp/GEOS.fp.asm.tavg1_2d_flx_Nx."
-    else:
-        raise ValueError(f"Unknown meteorological data: {met}")
-    
-    
-    # TURBULENCE SCHEME SELECTION
-    print(f"Turbulence scheme: {turbulence_scheme}")
-    if turbulence_scheme not in ['hanna', 'default']:
-        print(f"⚠️ Unknown scheme '{turbulence_scheme}', using 'hanna'")
-        turbulence_scheme = 'hanna'
-    
-    # SPATIAL INTERPOLATION SELECTION
-    print(f"Spatial interpolation: {spatial_interp}")
-    if spatial_interp not in ['nearest', 'bilinear']:
-        print(f"⚠️ Unknown interpolation '{spatial_interp}', using 'nearest'")
-        spatial_interp = 'nearest'
-    
+    if start_time is None or duration_hours is None:
+        raise ValueError("start_time and duration_hours must be specified")
+    positive = dict(duration_hours=duration_hours, dt=dt, max_substep=max_substep,
+                    resolution_x=resolution_x, resolution_y=resolution_y,
+                    fp_layer_height=fp_layer_height, ztop=ztop)
+    for name, value in positive.items():
+        if not np.isfinite(value) or value <= 0.:
+            raise ValueError(f"{name} must be finite and > 0")
+    if not isinstance(n_particles, (int, np.integer)) or n_particles <= 0:
+        raise ValueError("n_particles must be a positive integer")
     if footprint_bounds is None:
         raise ValueError("Must specify footprint_bounds")
-    lat_min, lat_max = footprint_bounds[0]
-    lon_min, lon_max = footprint_bounds[1]
-
-    # Initialize the meteorological data cache
-    met_cache = MetDataCache(met_dir, wind_fn_prefix, pblh_fn_prefix, 
-                            lat_min, lat_max, lon_min, lon_max)
-        
-    print("CALCULATING ATMOSPHERIC FOOTPRINT")
-    print("=" * 50)
-    print(f"Receptor: {receptor_lat:.3f}°N, {receptor_lon:.3f}°E, {receptor_height}magl")
-    print(f"Particles: {n_particles}")
-    
-    # Create time array for backward integration
-    total_duration_seconds = (start_time - end_time) / np.timedelta64(1, 's')
-    n_timesteps_back = int(np.ceil(total_duration_seconds / dt))
-    
-    print(f"Time range: {start_time} → {end_time}")
-    print(f"Duration: {total_duration_seconds/3600:.1f} hours ({n_timesteps_back} steps)")
-    
-    # Calculate reference latitude for coordinate conversion
-    ref_lat = receptor_lat
-    
-    # ===== FOOTPRINT DOMAN INITIALIZATION =====
-    footprint_grid = FootprintGrid((lat_min, lat_max), (lon_min, lon_max), 
-                                  resolution_x, resolution_y)
-    
-    print(f"Domain: {len(footprint_grid.lat_centers)}×{len(footprint_grid.lon_centers)} cells")
-    print(f"Resolution: {resolution_y:.3f}° lat × {resolution_x:.3f}° lon")
-    print()
-    
-    # ======= Set some default/initial turbulence parameters =======
-    # =======   (will be overridden if using Hanna scheme)   =======
-    sigma2_u = 30.0
-    sigma2_v = 30.0
-    
-    # Mesoscale turbulence: default fallback before first met data load
-    met_interval_s = 3*3600
-    tau_meso = 0.5 * met_interval_s
-    
-    # ===== PARTICLE INITIALIZATION =====
-    # Initialize particles at receptor location
-    x_current, y_current = degrees_to_metres(receptor_lon, receptor_lat, ref_lat=ref_lat)
-    x_current = np.full(n_particles, x_current)  # Convert to array
-    y_current = np.full(n_particles, y_current)  
-    z_current = np.full(n_particles, receptor_height)
-    
-    # Initialize turbulent velocities (random)
-    u_turb_current = np.random.normal(0, np.sqrt(sigma2_u), n_particles)
-    v_turb_current = np.random.normal(0, np.sqrt(sigma2_v), n_particles)
-    w_turb_current = np.random.normal(0, 1.0, n_particles)  # Adjust as needed
-    
-    print("Starting backward transport simulation...")
-
-    # Spatial lookup cache is static for a fixed met domain/grid; build once after first load
-    spatial_cache = None
-
-    # Mesoscale velocity components: initialised to zero before the loop
-    u_meso_current = np.zeros(n_particles)
-    v_meso_current = np.zeros(n_particles)
-    w_meso_current = np.zeros(n_particles)
-
-    # ===== BACKWARD TRANSPORT LOOP =====
-    for t in range(n_timesteps_back):
-
-        # Number of particles remaining in domain
-        n_particles_domain = len(x_current)
-
-        # Calculate current time and effective timestep (backward from start_time)
-        elapsed_seconds = t * dt
-        remaining_seconds = total_duration_seconds - elapsed_seconds
-        if remaining_seconds <= 0:
-            break
-        dt_step = min(dt, remaining_seconds)
-        elapsed_ns = int(np.round(elapsed_seconds * 1e9))
-        current_time = start_time - np.timedelta64(elapsed_ns, 'ns')
-        
-        # Convert particle positions to lat/lon for data lookup
-        current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
-        
-        # Interpolate meteorological data linearly in time between met files
-        u_3d, v_3d, omega_3d, T_3d, height_3d, PL_3d, rho_3d, pblh_xy, ustar_xy, \
-            Ts_xy, heatflux_xy, sourfaceroughness_xy = \
-            met_cache.get_interpolated_data(current_time)
-
-        if t == 0:
-            times_3d_ns = met_cache.current_data.get('times_3d_ns', None)
-            if times_3d_ns is not None and len(times_3d_ns) > 1:
-                met_interval_s = float(np.median(np.diff(times_3d_ns))) / 1e9
-                if met_interval_s > 0:
-                    tau_meso = 0.5 * met_interval_s
-        
-        # Create spatial cache once (asses met grid does not change with time)
-        if spatial_cache is None:
-            lat2d = met_cache.coordinate_cache['lat2d']
-            lon2d = met_cache.coordinate_cache['lon2d']
-            spatial_cache = create_spatial_lookup_cache(u_3d, lat2d, lon2d)
-            lat2d = met_cache.coordinate_cache['lat2d']
-        else:
-            lat2d = met_cache.coordinate_cache['lat2d']
-        
-        height_vals = height_3d
-        rho_vals = rho_3d
-
-        (
-            x_indices,
-            y_indices,
-            lev_indices,
-            p_particles,
-            u_vals_interp,
-            v_vals_interp,
-            omega_result,
-            T_result,
-            ustar_particles,
-            heatflux_particles,
-            surface_roughness_particles,
-            T_surface,
-            pblh_at_particles,
-        ) = _interpolate_met_to_particle_locations(
-            spatial_interp=spatial_interp,
-            spatial_cache=spatial_cache,
-            current_lats=current_lats,
-            current_lons=current_lons,
-            z_current=z_current,
-            u_3d=u_3d,
-            v_3d=v_3d,
-            omega_3d=omega_3d,
-            T_3d=T_3d,
-            height_3d=height_3d,
-            PL_3d=PL_3d,
-            pblh_xy=pblh_xy,
-            ustar_xy=ustar_xy,
-            Ts_xy=Ts_xy,
-            heatflux_xy=heatflux_xy,
-            surface_roughness_xy=sourfaceroughness_xy,
-        )
-            
-
-        # Convert omega to w (Pa/s to m/s)
-        w_wind = -omega_result * (R_gas * T_result) / (g * p_particles)
-        w_wind = np.clip(w_wind, -1, 1) # Surface winds can sometimes blow up with Omega conversion
-        
-        # Reverse the mean winds -- this should be an option really...
-        u_wind = -u_vals_interp
-        v_wind = -v_vals_interp
-        w_wind = -w_wind 
-        
-        # Calculate turbulence at each particle location
-        sigma2_u_current, sigma2_v_current, sigma2_w_current, tau_L_u_current, tau_L_v_current, tau_L_w_current, dsigwdz_current = \
-                    calculate_turbulence_at_particles(x_indices, y_indices, z_current, p_particles, pblh_at_particles, 
-                                        u_3d, v_3d, height_3d, rho_vals,
-                                        T_surface, heatflux_particles, current_lats, ustar_particles, surface_roughness_particles,
-                                        lev_coords=met_cache.coordinate_cache['lev1d'],
-                                        x_coords=met_cache.coordinate_cache['x1d'],
-                                        y_coords=met_cache.coordinate_cache['y1d'],
-                                        scheme=turbulence_scheme)
-
-        # Enforce minimum tau for numerical stability (tau >= dt_step/2)
-        min_tau_allowed = dt_step / 2.0
-        # Ensure arrays and scalars are handled consistently
-        tau_L_u_current = np.maximum(tau_L_u_current, min_tau_allowed)
-        tau_L_v_current = np.maximum(tau_L_v_current, min_tau_allowed)
-        tau_L_w_current = np.maximum(tau_L_w_current, min_tau_allowed)
-        # Ensure mesoscale timescale also respects the minimum
-        tau_meso = max(tau_meso, min_tau_allowed)
-
-        # Langevin equations
-        decay_u = np.exp(-dt_step / tau_L_u_current)
-        decay_v = np.exp(-dt_step / tau_L_v_current)
-        noise_amp_u = np.sqrt(sigma2_u_current * (1 - decay_u**2))
-        noise_amp_v = np.sqrt(sigma2_v_current * (1 - decay_v**2))
-        
-        # Vertical (dynamic parameters)
-        decay_w = np.exp(-dt_step / tau_L_w_current)
-        noise_amp_w = np.sqrt(sigma2_w_current * (1 - decay_w**2))
-        
-        # Generate white noise
-        xi_u = np.random.normal(0, 1, size=n_particles_domain)
-        xi_v = np.random.normal(0, 1, size=n_particles_domain)
-        xi_w = np.random.normal(0, 1, size=n_particles_domain)
-        
-        # Update turbulent velocities 
-        u_turb_current = u_turb_current * decay_u + noise_amp_u * xi_u
-        v_turb_current = v_turb_current * decay_v + noise_amp_v * xi_v
-        w_turb_current = w_turb_current * decay_w + noise_amp_w * xi_w
-
-        # Add draft correction term for vertical turbulence (Thomson 1984)
-        in_bl_current = z_current <= pblh_at_particles
-        drift_correction = calculate_drift_correction_hanna(
-                x_indices, y_indices, lev_indices,
-                height_vals, rho_vals,
-                u_3d, 
-                sigma2_w_current, dsigwdz_current, in_bl_current
-            )
-
-        w_turb_current += drift_correction * dt_step
-
-        # Add mesoscale turbulence term, given the coarse resolution  
-        # Note: should probably refine the "turbmeso" parameter.
-        sigma2_u_meso, sigma2_v_meso, sigma2_w_meso = calculate_mesoscale_turbulence(
-            x_indices, y_indices, z_current,
-            u_3d, v_3d, lev_indices, turbmeso=0.25
-        )
-         
-        # Mesoscale turbulence (component-wise, FLEXPART-style)
-        decay_meso = np.exp(-dt_step / tau_meso)
-        noise_amp_meso_u = np.sqrt(sigma2_u_meso * (1 - decay_meso**2))
-        noise_amp_meso_v = np.sqrt(sigma2_v_meso * (1 - decay_meso**2))
-        noise_amp_meso_w = np.sqrt(sigma2_w_meso * (1 - decay_meso**2))
-        
-        xi_meso_u = np.random.normal(0, 1, size=n_particles_domain)
-        xi_meso_v = np.random.normal(0, 1, size=n_particles_domain)
-        xi_meso_w = np.random.normal(0, 1, size=n_particles_domain)
-        
-        # Update mesoscale component velocities
-        u_meso_current = u_meso_current * decay_meso + noise_amp_meso_u * xi_meso_u
-        v_meso_current = v_meso_current * decay_meso + noise_amp_meso_v * xi_meso_v
-        w_meso_current = w_meso_current * decay_meso + noise_amp_meso_w * xi_meso_w
-
-        # Add mesoscale to total turbulent velocity
-        u_turb_current += u_meso_current
-        v_turb_current += v_meso_current
-        w_turb_current += w_meso_current
-        
-        # Apply PBL boundary interaction using Thomson et al. (1997) critical velocity approach
-        w_turb_current, _ = pbl_boundary_interaction(
-            z_current, w_turb_current, pblh_at_particles,
-            np.sqrt(sigma2_w_current), dt_step
-        )
-
-        # Total velocities
-        u_total = u_wind + u_turb_current
-        v_total = v_wind + v_turb_current
-        w_total = w_wind + w_turb_current
-        
-        # Update positions 
-        x_current = x_current + u_total * dt_step
-        y_current = y_current + v_total * dt_step
-        z_current = z_current + w_total * dt_step
-        
-        # Reflect particles at the surface.
-        z_current, w_turb_current = vertical_boundary_reflection(z_current, w_turb_current, ztop)
-        
-        # ===== Footprint calculation =====
-        # Convert current positions to lat/lon
-        current_lons, current_lats = metres_to_degrees(x_current, y_current, ref_lat=ref_lat)
-                
-        # Footprint calculation considers particles within a specified layer height (e.g., 100 m)
-        in_fp_layer = z_current <= fp_layer_height
-        if np.any(in_fp_layer):
-            # Extract particles within boundary layer
-            fp_lats = current_lats[in_fp_layer]
-            fp_lons = current_lons[in_fp_layer]
-
-            # Recompute density at current particle locations for consistent weighting
-            # Fast path for nearest interpolation: direct index mapping on regular grid
-            if spatial_interp == 'nearest' and spatial_cache['nlat'] > 1 and spatial_cache['nlon'] > 1:
-                lat0 = spatial_cache['lat_coords'][0]
-                lon0 = spatial_cache['lon_coords'][0]
-                dlat = spatial_cache['lat_coords'][1] - spatial_cache['lat_coords'][0]
-                dlon = spatial_cache['lon_coords'][1] - spatial_cache['lon_coords'][0]
-                fp_y_indices = np.rint((fp_lats - lat0) / dlat).astype(np.int32)
-                fp_x_indices = np.rint((fp_lons - lon0) / dlon).astype(np.int32)
-                fp_y_indices = np.clip(fp_y_indices, 0, spatial_cache['nlat'] - 1)
-                fp_x_indices = np.clip(fp_x_indices, 0, spatial_cache['nlon'] - 1)
+    (lat_min, lat_max), (lon_min, lon_max) = footprint_bounds
+    if not (-90. < lat_min < lat_max < 90.) or not (0. < lon_max - lon_min <= 360.):
+        raise ValueError("Bounds must increase, exclude the poles, and span at most 360 degrees longitude")
+    if not (lat_min <= receptor_lat <= lat_max and lon_min <= receptor_lon <= lon_max
+            and np.isfinite(receptor_height) and 0. <= receptor_height <= ztop):
+        raise ValueError("Receptor must be inside the domain and between ground and ztop")
+    if turbulence_scheme not in ('hanna', 'default'):
+        raise ValueError("turbulence_scheme must be 'hanna' or 'default'")
+    if spatial_interp not in ('nearest', 'bilinear'):
+        raise ValueError("spatial_interp must be 'nearest' or 'bilinear'")
+    prefixes = {
+        'merra2': ('merra2/MERRA2_400.inst3_3d_asm_Nv.', 'merra2/MERRA2_400.tavg1_2d_flx_Nx.'),
+        'geosfp': ('geosfp/GEOS.fp.asm.inst3_3d_asm_Nv.', 'geosfp/GEOS.fp.asm.tavg1_2d_flx_Nx.'),
+    }
+    if met not in prefixes:
+        raise ValueError(f"Unknown meteorological data: {met}")
+    start_time = np.datetime64(start_time, 'ns')
+    if np.isnat(start_time):
+        raise ValueError("start_time must be a valid datetime")
+    duration = float(duration_hours) * 3600.
+    cache = MetDataCache(met_dir, *prefixes[met], lat_min, lat_max, lon_min, lon_max)
+    grid = FootprintGrid((lat_min, lat_max), (lon_min, lon_max), resolution_x, resolution_y)
+    lons, lats, z = (np.full(n_particles, q, dtype=float) for q in
+                     (receptor_lon, receptor_lat, receptor_height))
+    u_turb = v_turb = w_turb = None
+    elapsed = 0.
+    grid.integration_steps = 0
+    grid.particle_steps = 0
+    backend = 'compiled transport' if advance_particles is not None else 'NumPy transport'
+    print(f"Calculating backward footprint: {n_particles} particles, {duration_hours:g} hours, "
+          f"{turbulence_scheme} ({backend}; max step {max_substep:g} s)")
+    next_progress = 0.1
+    while elapsed < duration and z.size:
+        interval = min(float(dt), duration - elapsed)
+        met_time = start_time - np.timedelta64(int(round((elapsed + interval / 2.) * 1e9)), 'ns')
+        fields = getattr(cache, 'get_particle_data', cache.get_interpolated_data)(met_time)
+        u3, v3, _, T3, heights, pressure, rho3, h2, ust2, Ts2, H2, rough2 = fields
+        w3 = getattr(cache, 'get_vertical_velocity_sampler', cache.get_vertical_velocity)(met_time, fields)
+        coords = cache.coordinate_cache
+        spatial = create_spatial_lookup_cache(u3, coords['lat2d'], coords['lon2d'])
+        # Surface density uses the lowest geometric level in every column.
+        # Native columns are monotonic, as required by vertical interpolation.
+        ks = np.where(heights[0] < heights[-1], 0, heights.shape[0] - 1)
+        spatial['lowest_level_indices'] = ks
+        rho_surface = IndexedField(ks.shape, lambda ix: rho3[ks[ix], ix[0], ix[1]])
+        turbulence_columns = {}
+        # Particle clocks are independent within the frozen met interval.
+        # A near-surface particle must not impose its short step on the ensemble.
+        all_lons, all_lats, all_z = lons, lats, z
+        all_u, all_v, all_w = u_turb, v_turb, w_turb
+        clocks = np.zeros(len(z))
+        survivors = np.ones(len(z), dtype=bool)
+        pending = np.arange(len(z))
+        while pending.size:
+            lons, lats, z = all_lons[pending], all_lats[pending], all_z[pending]
+            if all_u is not None:
+                u_turb, v_turb, w_turb = all_u[pending], all_v[pending], all_w[pending]
+            sampled = _interpolate_met_to_particle_locations(
+                spatial_interp, spatial, lats, lons, z, u3, v3, w3, T3, heights,
+                pressure, h2, ust2, Ts2, H2, rough2, vertical_velocity=True)
+            xi, yi, ki, pp, um, vm, wm, tp, ust, H, rough, Ts, h = sampled
+            density = pp / (287.05 * tp)
+            if np.any(~np.isfinite(density) | (density <= 0.)):
+                raise ValueError("Invalid particle air density in meteorological data")
+            if spatial_interp == 'bilinear':
+                y0, y1, wy = get_bilinear_indices_and_weights(lats, spatial['lat_coords'], 0, 0, spatial['nlat'])
+                x0, x1, wx = get_bilinear_indices_and_weights(lons, spatial['lon_coords'], 0, 0, spatial['nlon'])
+                rho_s = bilinear_interpolate_2d(rho_surface, y0, y1, x0, x1, wy, wx)
             else:
-                fp_lat_indices_raw = np.searchsorted(spatial_cache['lat_coords'], fp_lats)
-                fp_lon_indices_raw = np.searchsorted(spatial_cache['lon_coords'], fp_lons)
+                rho_s = rho_surface[yi, xi]
 
-                fp_lat_indices = fp_lat_indices_raw.copy()
-                valid_fp_lat = (fp_lat_indices_raw > 0) & (fp_lat_indices_raw < spatial_cache['nlat'])
-                if np.any(valid_fp_lat):
-                    fp_dist_below = np.abs(fp_lats[valid_fp_lat] - spatial_cache['lat_coords'][fp_lat_indices_raw[valid_fp_lat]-1])
-                    fp_dist_above = np.abs(fp_lats[valid_fp_lat] - spatial_cache['lat_coords'][fp_lat_indices_raw[valid_fp_lat]])
-                    fp_closer_below = fp_dist_below < fp_dist_above
-                    fp_lat_indices[valid_fp_lat] = np.where(fp_closer_below, fp_lat_indices_raw[valid_fp_lat]-1, fp_lat_indices_raw[valid_fp_lat])
+            def turbulence_at(height, selection=None):
+                ix = slice(None) if selection is None else selection
+                return calculate_turbulence_at_particles(
+                    xi[ix], yi[ix], height, pp[ix], h[ix], u3, v3, heights, rho3,
+                    Ts[ix], H[ix], lats[ix], ust[ix], rough[ix],
+                    scheme=turbulence_scheme, surface_density=rho_s[ix],
+                    column_cache=turbulence_columns,
+                    lat_coords=spatial['lat_coords'], lon_coords=spatial['lon_coords'])
 
-                fp_lon_indices = fp_lon_indices_raw.copy()
-                valid_fp_lon = (fp_lon_indices_raw > 0) & (fp_lon_indices_raw < spatial_cache['nlon'])
-                if np.any(valid_fp_lon):
-                    fp_dist_below = np.abs(fp_lons[valid_fp_lon] - spatial_cache['lon_coords'][fp_lon_indices_raw[valid_fp_lon]-1])
-                    fp_dist_above = np.abs(fp_lons[valid_fp_lon] - spatial_cache['lon_coords'][fp_lon_indices_raw[valid_fp_lon]])
-                    fp_closer_below = fp_dist_below < fp_dist_above
-                    fp_lon_indices[valid_fp_lon] = np.where(fp_closer_below, fp_lon_indices_raw[valid_fp_lon]-1, fp_lon_indices_raw[valid_fp_lon])
-
-                fp_y_indices = np.clip(fp_lat_indices, 0, spatial_cache['nlat'] - 1)
-                fp_x_indices = np.clip(fp_lon_indices, 0, spatial_cache['nlon'] - 1)
-
-            fp_z = z_current[in_fp_layer]
-            fp_height_profiles = height_vals[:, fp_y_indices, fp_x_indices]
-            fp_height_diffs = np.abs(fp_height_profiles - fp_z[np.newaxis, :])
-            fp_lev_indices = np.argmin(fp_height_diffs, axis=0)
-
-            # Use local air density at the particle level (STILT Lin et al. 2003: rho at receptor)
-            rho_air = rho_vals[fp_lev_indices, fp_y_indices, fp_x_indices]
-            
-            # Use STILT-like approach (Lin et al, 2003) but for fixed height
-            weights = (mmair / (fp_layer_height * rho_air)) * (dt_step / n_particles)
-
-            # Add to footprint grid (only boundary layer particles with height weighting)
-            footprint_grid.add_particles(fp_lats, fp_lons, weights)
-
-
-        # If any particles have escaped above ztop, or lat/lon bounds, remove them 
-        mask_top_bound = z_current <= ztop
-        mask_lat_bound = np.logical_and(current_lats >= lat_min, current_lats <= lat_max)
-        mask_lon_bound = np.logical_and(current_lons >= lon_min, current_lons <= lon_max)
-        mask_within_bounds = mask_top_bound & mask_lat_bound & mask_lon_bound
-        # No point in running with no particles
-        if not np.any(mask_within_bounds):
-            print("All particles have exited the domain.")
-            break
-        x_current = x_current[mask_within_bounds]
-        y_current = y_current[mask_within_bounds]
-        z_current = z_current[mask_within_bounds]
-        u_turb_current = u_turb_current[mask_within_bounds]
-        v_turb_current = v_turb_current[mask_within_bounds]
-        w_turb_current = w_turb_current[mask_within_bounds] 
-        u_meso_current = u_meso_current[mask_within_bounds]
-        v_meso_current = v_meso_current[mask_within_bounds]
-        w_meso_current = w_meso_current[mask_within_bounds]
-
-
-        # Progress indicator 
-        if n_timesteps_back > 10 and t % max(1, n_timesteps_back // 10) == 0:
-            hours_complete = min(total_duration_seconds, (t + 1) * dt) / 3600
-            print(f"  Progress: {(t + 1)/n_timesteps_back*100:.0f}% ({hours_complete:.1f} hours back)")
-    
-    print(f"✅ Footprint calculation complete!")
-
-    return footprint_grid
+            su2, sv2, sw2, tu, tv, tw, gradient = turbulence_at(z)
+            if all_u is None or advance_particles is None:
+                sigma = np.sqrt(sw2)
+                wind_speed = np.hypot(um, vm)
+                c = np.divide(um, wind_speed, out=np.ones_like(um), where=wind_speed > 1e-8)
+                s = np.divide(vm, wind_speed, out=np.zeros_like(vm), where=wind_speed > 1e-8)
+            if all_u is None:
+                along = np.random.normal(size=len(z)) * np.sqrt(su2)
+                cross = np.random.normal(size=len(z)) * np.sqrt(sv2)
+                u_turb, v_turb = c * along - s * cross, s * along + c * cross
+                w_turb = np.random.normal(size=len(z)) * sigma
+                all_u, all_v, all_w = u_turb.copy(), v_turb.copy(), w_turb.copy()
+            in_bl = np.isfinite(h) & (h > 0.) & (z <= h)
+            drift = calculate_drift_correction_hanna(
+                xi, yi, ki, heights, rho3, u3, sw2, gradient, in_bl, w_turb)
+            if advance_particles is not None:
+                noise = np.random.normal(size=(6, len(z)))
+                step, u_new, v_new, w_new, dz, new_lons, new_lats = advance_particles(
+                    lons, lats, z, u_turb, v_turb, w_turb, su2, sv2, sw2, tu, tv, tw,
+                    gradient, um, vm, wm, drift, h, interval - clocks[pending],
+                    float(max_substep), float(fp_layer_height), noise)
+            else:
+                vertical_speed = np.abs(w_turb) + np.abs(wm) + 3. * sigma
+                # Resolve the local variance length scale and drift acceleration.
+                remaining = interval - clocks[pending]
+                step = np.minimum(float(max_substep), remaining)
+                scale_time = np.divide(0.1 * sigma, np.abs(gradient) * vertical_speed,
+                                       out=np.full_like(z, np.inf), where=(np.abs(gradient) * vertical_speed) > 0.)
+                drift_time = np.divide(0.2 * sigma, np.abs(drift),
+                                       out=np.full_like(z, np.inf), where=np.abs(drift) > 0.)
+                layer_depth = np.minimum(np.where(np.isfinite(h) & (h > 0.), h, fp_layer_height), fp_layer_height)
+                travel_time = np.divide(0.25 * layer_depth, vertical_speed,
+                                        out=np.full_like(z, np.inf), where=vertical_speed > 0.)
+                step = np.minimum(np.minimum(step, scale_time), np.minimum(drift_time, travel_time))
+                near_boundary = (z < vertical_speed * step) | (np.isfinite(h) & (np.abs(z - h) < vertical_speed * step))
+                step = np.where(near_boundary, np.minimum(step, 0.1 * tw), step)
+                if np.any(~np.isfinite(step) | (step <= 0.) | ((step < 1e-7) & (remaining > 1e-6))):
+                    raise RuntimeError("Turbulence requires an unresolved transport substep; check meteorology")
+                noise = np.random.normal(size=(6, len(z)))
+                along, cross = c * u_turb + s * v_turb, -s * u_turb + c * v_turb
+                along, da = integrate_ornstein_uhlenbeck(along, su2, tu, step, noise[0], noise[1])
+                cross, dc = integrate_ornstein_uhlenbeck(cross, sv2, tv, step, noise[2], noise[3])
+                w_new, dz = integrate_ornstein_uhlenbeck(w_turb, sw2, tw, step, noise[4], noise[5], drift)
+                u_new, v_new = c * along - s * cross, s * along + c * cross
+                new_lons, new_lats = advect_spherical(lons, lats,
+                    -um * step + c * da - s * dc, -vm * step + s * da + c * dc)
+            # Apply the Gaussian interface mapping to the integrated turbulent
+            # path. Boundary substeps are short relative to the velocity memory.
+            interface = np.where(np.isfinite(h) & (h > 0.), h, np.inf)
+            candidates = ((z <= interface) & (z + dz > interface)) | ((z >= interface) & (z + dz < interface))
+            below, above = np.ones_like(z), np.ones_like(z)
+            if np.any(candidates):
+                ids = np.flatnonzero(candidates)
+                below[ids] = np.sqrt(turbulence_at(np.nextafter(h[ids], -np.inf), ids)[2])
+                above[ids] = np.sqrt(turbulence_at(np.nextafter(h[ids], np.inf), ids)[2])
+            if finish_particles is not None:
+                pending_next = finish_particles(
+                    grid.footprint, lons, lats, z, new_lons, new_lats, u_new, v_new, w_new, dz,
+                    wm, h, below, above, step, density, n_particles, fp_layer_height, ztop,
+                    lat_min, lat_max, lon_min, lon_max, resolution_y, resolution_x, pending,
+                    all_lons, all_lats, all_z, all_u, all_v, all_w, clocks, survivors, interval)
+                grid.particle_steps += len(pending)
+                pending = pending_next
+            else:
+                path_w = dz / step
+                fraction = np.ones_like(z)
+                if np.any(candidates):
+                    fraction[ids] = np.clip((h[ids] - z[ids]) / dz[ids], 0., 1.)
+                z_turb, mapped_w, transmitted = pbl_boundary_interaction(z, path_w, interface, below, above, step)
+                if np.any(candidates):
+                    ratio = np.where(path_w > 0., above / below, below / above)
+                    w_new = np.where(candidates & transmitted, mapped_w + (w_new - path_w) * ratio,
+                                     np.where(candidates, -w_new, w_new))
+                raw_end_z = z_turb - wm * step
+                lat_b = lats + fraction * (new_lats - lats)
+                lon_b = lons + fraction * (new_lons - lons)
+                raw_break_z = np.where(candidates, h - wm * step * fraction, raw_end_z)
+                alive = np.ones(len(z), dtype=bool)
+                weight_rate = 0.029 / (fp_layer_height * density * n_particles)
+                _record_reflected_segment(grid, (lats, lons, z), (lat_b, lon_b, raw_break_z),
+                                          step * fraction, weight_rate, alive, fp_layer_height, ztop)
+                if np.any(candidates):
+                    _record_reflected_segment(grid, (lat_b, lon_b, raw_break_z), (new_lats, new_lons, raw_end_z),
+                                              step * (1. - fraction), weight_rate, alive, fp_layer_height, ztop)
+                w_new = np.where(raw_end_z < 0., -w_new, w_new)
+                all_lons[pending], all_lats[pending], all_z[pending] = new_lons, new_lats, np.abs(raw_end_z)
+                all_u[pending], all_v[pending], all_w[pending] = u_new, v_new, w_new
+                clocks[pending] = np.minimum(interval, clocks[pending] + step)
+                survivors[pending] &= alive
+                pending = pending[survivors[pending] & (clocks[pending] < interval)]
+                grid.particle_steps += len(alive)
+            grid.integration_steps += 1
+        lons, lats, z = all_lons[survivors], all_lats[survivors], all_z[survivors]
+        u_turb, v_turb, w_turb = all_u[survivors], all_v[survivors], all_w[survivors]
+        elapsed = min(duration, elapsed + interval)
+        if elapsed / duration >= next_progress:
+            print(f"  {elapsed / duration:.0%} complete; {len(z)} particles remain")
+            next_progress += 0.1
+    print(f"Footprint complete ({grid.integration_steps} transport substeps)")
+    return grid

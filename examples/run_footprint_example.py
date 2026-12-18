@@ -30,7 +30,7 @@ def main():
     
     # Meteorological data source
     met_data = "geosfp"  # Options: "merra2" or "geosfp"
-    met_dir = "/home/lwestern/LPDM/"  # Directory containing met data
+    met_dir = "/home/lwestern/agage/meteorology/"  # Directory containing met data
     
     # Domain boundaries
     lat_min, lat_max = 10, 70
@@ -65,7 +65,8 @@ def main():
         duration_hours=24*20,      # 20 days backward
         footprint_bounds=((lat_min, lat_max), (lon_min, lon_max)),
         turbulence_scheme='hanna',
-        dt=60*5,                   # 5-minute timestep
+        dt=60*5,                   # 5-minute meteorology refresh
+        max_substep=120.,          # Transport cap; adaptive steps can be shorter
         met=met_data,
         met_dir=met_dir,
         spatial_interp='nearest'   # Options: 'nearest' (fast) or 'bilinear' (more accurate)

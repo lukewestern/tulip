@@ -217,10 +217,43 @@ Calculate atmospheric footprint using backward LPDM.
 - `turbulence_scheme`: `'hanna'` or `'default'` (`'hanna'` is confusingly the default option, strongly recommended)
 - `met`: Meteorological data source (`'merra2'` or `'geosfp'`)
 - `spatial_interp`: `'nearest'` (default) or `'bilinear'` - spatial interpolation method
-- `dt`: Timestep in seconds
+- `dt`: Maximum meteorology refresh interval in seconds (default 300)
+- `max_substep`: Maximum internal transport step in seconds (default 120); each particle uses shorter adaptive steps where required
+
+For faster transport, install `pip install -e '.[speed]'` to enable the optional
+Numba kernels automatically. The first run includes compilation overhead.
+Set `TULIP_DISABLE_JIT=1` before starting Python to use the NumPy reference
+kernels. See [physics and performance notes](docs/physics.md#performance).
 
 **Returns:**
 - `FootprintGrid` object with integrated footprint.
+
+## Transport physics
+
+Surface density and particle levels are located from geometric height. The
+`lev` coordinate in MERRA-2 and GEOS-FP `Nv` files is a model-layer label;
+pressure comes from `PL`. Boundary-layer turbulence uses the Gaussian Hanna
+equations, with stability determined by `h/abs(L)`, local initial velocities,
+and along-/cross-wind horizontal components. Shallow PBL heights are retained.
+
+Transport uses spherical east/north displacements and a joint Ornstein–Uhlenbeck
+velocity/displacement update. Each particle takes independent adaptive steps
+within a meteorology interval. Residence is integrated along the numerical
+path, including layer, ground, PBL-interface, grid-cell and domain crossings.
+Mean vertical advection includes changes in pressure-surface height and terrain;
+it obeys an impermeable ground condition and has no arbitrary velocity clipping.
+
+These corrections change previously calculated footprints. For quantitative
+applications, check particle-count and timestep convergence, including smaller
+`dt` and `max_substep`. Use `spatial_interp='bilinear'` for continuous sampling
+of the resolved mean meteorology. See [physics and validation notes](docs/physics.md)
+for the equations, numerical approximations and remaining model limitations.
+
+Vertical interpolation reuses shared lookups, and FT turbulence columns are
+cached within each meteorology interval. The daily meteorology cache retains
+at most three days to bound memory use on long runs. A short, reproducible
+[transport benchmark](benchmarks/benchmark_transport.py) and profiling
+instructions are described in the [performance notes](docs/physics.md#performance).
 
 ## License
 

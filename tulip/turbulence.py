@@ -1,368 +1,260 @@
-"""Turbulence parameterization schemes for atmospheric transport."""
+"""Gaussian Langevin turbulence and Hanna boundary-layer statistics."""
 
 import numpy as np
+
+from .utils import _vertical_brackets
+from ._met_fields import as_grid
+from ._accelerated import integrate_ou, hanna_profiles
+
+
+def update_ornstein_uhlenbeck(w, sigma2, tau, dt, noise, drift=0.0):
+    """Exact velocity update with coefficients and acceleration frozen over dt."""
+    dt = np.asarray(dt, dtype=float)
+    tau = np.asarray(tau, dtype=float)
+    if np.any(dt < 0) or np.any(tau <= 0) or np.any(np.asarray(sigma2) < 0):
+        raise ValueError("dt and variance must be non-negative; tau must be positive")
+    q = -np.expm1(-dt / tau)
+    return (1.0 - q) * w + np.sqrt(sigma2 * q * (2.0 - q)) * noise + drift * tau * q
+
+
+def integrate_ornstein_uhlenbeck(w, sigma2, tau, dt, noise, displacement_noise, drift=0.0):
+    """Joint exact OU endpoint velocity and time-integrated displacement.
+
+    The two supplied noises must be independent standard normal variates.
+    The velocity and displacement innovations share ``noise`` so their
+    covariance, ballistic limit, and long-time diffusivity are preserved.
+    Spatially varying coefficients still require short transport substeps.
+    """
+    if integrate_ou is not None and np.ndim(w) == 1:
+        values = (w, sigma2, tau, dt, noise, displacement_noise, drift)
+        shape = np.broadcast(*values).shape
+        if len(shape) == 1:
+            inputs = tuple(np.broadcast_to(value, shape) for value in values)
+            return integrate_ou(*inputs)
+    velocity = update_ornstein_uhlenbeck(w, sigma2, tau, dt, noise, drift)
+    tau = np.asarray(tau, dtype=float)
+    r = dt / tau
+    q = -np.expm1(-r)
+    # Series avoid cancellation in the conditional displacement variance.
+    small = r < 1e-3
+    residual = np.where(small, r**3 / 6.0 * (1.0 - r**2 / 10.0 + 17.0 * r**4 / 1680.0),
+                        2.0 * r - 4.0 * np.tanh(r / 2.0))
+    r_minus_q = np.where(small, r**2 * (0.5 - r / 6.0 + r**2 / 24.0 - r**3 / 120.0), r - q)
+    correlated = np.sqrt(np.maximum(q**3 / (2.0 - q), 0.0))
+    displacement = tau * q * w + drift * tau**2 * r_minus_q + np.sqrt(sigma2) * tau * (
+        correlated * noise + np.sqrt(np.maximum(residual, 0.0)) * displacement_noise
+    )
+    return velocity, displacement
+
+
+def _column_gradient(values, heights):
+    """Signed finite differences for columns in either vertical ordering."""
+    if len(heights) == 1:
+        return np.zeros_like(values, dtype=float)
+    k = np.arange(len(heights))
+    km, kp = np.maximum(k - 1, 0), np.minimum(k + 1, len(k) - 1)
+    dz = heights[kp] - heights[km]
+    return np.divide(values[kp] - values[km], dz, out=np.zeros_like(values, dtype=float),
+                     where=np.abs(dz) > 1e-8)
+
+
+def _sample_column(values, heights, z, columns):
+    """Piecewise linear value and matching derivative, clamped outside a column."""
+    nlev = len(heights)
+    if nlev == 1:
+        return values[0, columns], np.zeros_like(z, dtype=float)
+    k0, k1, _, _ = _vertical_brackets(heights, z, (columns,), include_equal=True)
+    z0, z1 = heights[k0, columns], heights[k1, columns]
+    dz = z1 - z0
+    weight = np.clip(np.divide(z - z0, dz, out=np.zeros_like(z), where=np.abs(dz) > 1e-8), 0., 1.)
+    gradient = np.divide(values[k1, columns] - values[k0, columns], dz,
+                         out=np.zeros_like(z), where=np.abs(dz) > 1e-8)
+    inside = (z >= np.minimum(z0, z1)) & (z <= np.maximum(z0, z1))
+    return values[k0, columns] * (1. - weight) + values[k1, columns] * weight, np.where(inside, gradient, 0.)
 
 
 def calculate_turbulence_at_particles(
     x_indices, y_indices, z_particles, p_particles, pblh_at_particles,
     u_3d, v_3d, height_3d, rho_vals,
     T_surface, heatflux_particles, latitude, ustar_at_particles,
-    surface_roughness_particles,
-    lev_coords=None,
-    x_coords=None,
-    y_coords=None,
-    scheme='hanna',
-    norm_depth_m=500.0,
+    surface_roughness_particles, lev_coords=None, x_coords=None, y_coords=None,
+    scheme='hanna', norm_depth_m=500.0, lat_coords=None, lon_coords=None,
+    surface_density=None, column_cache=None,
 ):
+    """Return along-/cross-wind and vertical variances, timescales, and dσw/dz.
+
+    Heights and PBLH are metres AGL, pressure is Pa, sensible heat flux is
+    upward-positive W/m². Hanna statistics follow the Gaussian FLEXPART
+    ``hanna`` equations (https://github.com/flexpart/flexpart/blob/master/src/hanna.f90).
+    Derivatives are taken from the actual returned sigma profile, including
+    its 0.01 m/s background. Surface density comes from the lowest height.
+    Non-positive/missing PBLH selects free-tropospheric statistics.
+
+    FT dissipation uses deformation/absolute vorticity and vector vertical
+    shear over ``norm_depth_m``. It is interpolated in geometric height;
+    ``lev_coords`` is retained for API compatibility and never treated as
+    pressure. Supply geographic grid coordinates for spherical metrics, or
+    Cartesian x/y grid coordinates in metres.
+
+    ``column_cache`` optionally reuses FT sigma profiles on a geographic grid
+    within one frozen meteorology interval. Use a fresh dictionary whenever
+    meteorology, grid coordinates, or ``norm_depth_m`` change.
     """
-    Compute boundary layer and free troposphere turbulence parameters for particles.
-    Unless running with fixed values (scheme='default'), which is very much not recommended,
-    this function uses the Hanna (1982) parameterization for particles in theboundary layer 
-    for particles (as given in the FLEXPART v6.2 documentation) and the formulation
-    of Brown (1973) as explained in Mirza et al. (2020) for free troposphere particles.
-    
-    Returns:
-        sigma2_u_particles, sigma2_v_particles, sigma2_w_particles,
-        tau_L_u_particles, tau_L_v_particles, tau_L_w_particles
-        
-    Notes / assumptions:
-      - heatflux_particles: sensible heat flux H (W/m2), upward positive.
-      - rho_vals: 3D array (lev,y,x) or (z,y,x). We use level 0 for surface rho if available.
-      - T_surface: 2-m or surface T in K. If q_surface given (kg/kg), theta_v computed; else
-        theta_v ~= T_surface assumed (reasonable in many cases but not ideal).
-      - pblh_at_particles: mixing-layer height (m). If <=0 or NaN, particles considered FT.
-    - u_3d, v_3d, height_3d can be arrays or xarray-like objects.
-    """
-    # --- safety & constants ---
-    eps = 1e-8
-    kappa = 0.40
-    g = 9.80665
-    cp = 1005.0
-    omega_rot = 7.2921159e-5  # rad/s
-
-    # Prevent unrealistic PBLH
-    pblh_at_particles  = np.maximum(pblh_at_particles, 200.0)
-
-    # cast to arrays
-    x_idx = np.asarray(x_indices, dtype=int)
-    y_idx = np.asarray(y_indices, dtype=int)
-    z = np.asarray(z_particles, dtype=float)
-    p_part = np.asarray(p_particles, dtype=float)
-    pblh = np.asarray(pblh_at_particles, dtype=float)
-    H = np.asarray(heatflux_particles, dtype=float)
-    ustar = np.asarray(ustar_at_particles, dtype=float)
-    z0 = np.asarray(surface_roughness_particles, dtype=float)
-
+    x_idx, y_idx = np.asarray(x_indices, int), np.asarray(y_indices, int)
+    z = np.asarray(z_particles, float)
     n = z.size
-    # output arrays (std dev, not variance; will square at return)
-    sigma_u = np.zeros(n, dtype=float)
-    sigma_v = np.zeros(n, dtype=float)
-    sigma_w = np.zeros(n, dtype=float)
-    tau_u = np.zeros(n, dtype=float)
-    tau_v = np.zeros(n, dtype=float)
-    tau_w = np.zeros(n, dtype=float)
-    dsigwdz = np.zeros(n, dtype=float)
-
-    # quick default scheme
+    if scheme not in ('hanna', 'default'):
+        raise ValueError("scheme must be 'hanna' or 'default'")
     if scheme == 'default':
-        sigma_u[:] = 1.5
-        sigma_v[:] = 1.5
-        sigma_w[:] = 0.5
-        tau_u[:] = 300.0
-        tau_v[:] = 300.0
-        tau_w[:] = 300.0
-        return sigma_u**2, sigma_v**2, sigma_w**2, tau_u, tau_v, tau_w, dsigwdz
-
-    # --- surface rho and theta_v ---
-    # Attempt to fetch surface rho from rho_vals if shaped (lev,y,x), else assume rho_vals already surface-per-particle
-    rho_vals_arr = np.asarray(rho_vals)
-    if rho_vals_arr.ndim == 3:
-        # assume indexing [lev=0, y, x]
-        rho_surf = rho_vals_arr[0, y_idx, x_idx].astype(float)
-    elif rho_vals_arr.ndim == 2 and rho_vals_arr.shape[0] == n:
-        rho_surf = rho_vals_arr[:, y_idx[0], x_idx[0]] if rho_vals_arr.shape[1] != n else rho_vals_arr
-        # fallback: try elementwise if shapes confusing
-        rho_surf = np.asarray(rho_vals_arr).reshape(-1)[:n]
+        return (np.full(n, 2.25), np.full(n, 2.25), np.full(n, 0.25),
+                np.full(n, 300.), np.full(n, 300.), np.full(n, 300.), np.zeros(n))
+    if norm_depth_m <= 0:
+        raise ValueError("norm_depth_m must be positive")
+    driver_dtype = float if hanna_profiles is None else None
+    h = np.broadcast_to(np.asarray(pblh_at_particles, dtype=driver_dtype), (n,))
+    H = np.broadcast_to(np.asarray(heatflux_particles, dtype=driver_dtype), (n,))
+    temp = np.broadcast_to(np.asarray(T_surface, dtype=driver_dtype), (n,))
+    ust = np.broadcast_to(np.asarray(ustar_at_particles, dtype=driver_dtype), (n,))
+    lat = np.broadcast_to(np.asarray(latitude, float), (n,))
+    # Keep full met grids in their native dtype; gather occupied columns
+    # before promoting to double precision inside the particle loop.
+    heights = as_grid(height_3d)
+    rho = as_grid(rho_vals)
+    if surface_density is not None:
+        rho_surf = np.broadcast_to(np.asarray(surface_density, dtype=driver_dtype), (n,))
+    elif rho.ndim == 3:
+        ks = np.argmin(heights[:, y_idx, x_idx], axis=0)
+        rho_surf = rho[ks, y_idx, x_idx]
+    elif rho.ndim == 2:
+        rho_surf = rho[y_idx, x_idx]
     else:
-        # if already per-particle
-        rho_surf = np.asarray(rho_vals_arr, dtype=float)
-        if rho_surf.size != n:
-            rho_surf = np.full(n, np.mean(rho_surf))
-
-    # --- Obukhov length (robust) ---
-    # Protect very small H (neutral): set L to large magnitude (neutral) when |H| small
-    H_safe = np.where(np.abs(H) < 1e-6, np.nan, H)
-    # L = - (u_*^3 * theta_v * rho * cp) / (kappa * g * H)
-    # Assume theta_v ~ T_surface (valid in well-mixed PBL)
-    L = - (ustar**3 * T_surface * rho_surf * cp) / (kappa * g * H_safe)
-    # mark neutral where H ~ 0
-    neutral_flag = np.isnan(L) | (np.abs(L) <= 1.0)  # threshold +-1 as your prior code used
-    stable_flag  = ~neutral_flag & (L > 1.0)
-    unstable_flag= ~neutral_flag & (L < -1.0)
-
-    # particles inside / above boundary layer
-    in_bl = z <= pblh
-    above_bl = ~in_bl | ~(pblh > 0)
-
-    # --- Coriolis f per particle ---
-    lat = np.asarray(latitude)
-    if lat.size == 1:
-        f_all = np.full(n, 2.0 * omega_rot * np.sin(np.deg2rad(float(lat))))
+        rho_surf = np.broadcast_to(rho, (n,))
+    in_bl = np.isfinite(h) & (h > 0.) & (z <= h)
+    if hanna_profiles is not None:
+        su, sv, sw, tu, tv, tw, grad = hanna_profiles(z, h, ust, H, temp, rho_surf)
     else:
-        f_all = 2.0 * omega_rot * np.sin(np.deg2rad(lat))
-        if f_all.size != n:
-            # fallback: use scalar mean
-            f_all = np.full(n, np.mean(f_all))
-    f_all = np.maximum(np.abs(f_all), 1e-6)
+        ust = np.maximum(ust, 1e-4)
+        if np.any(~np.isfinite(rho_surf) | (rho_surf <= 0)):
+            raise ValueError("Surface air density must be finite and positive")
+        if np.any(~np.isfinite(H) | ~np.isfinite(temp) | (temp <= 0.) | ~np.isfinite(ust)):
+            raise ValueError("Surface turbulence drivers must be finite and temperature positive")
+        # Inverse L is well behaved for neutral heat flux and strong instability.
+        inv_L = -0.4 * 9.80665 * H / (ust**3 * temp * rho_surf * 1005.0)
+        neutral = in_bl & (h * np.abs(inv_L) < 1.)
+        stable = in_bl & ~neutral & (inv_L > 0.)
+        unstable = in_bl & ~neutral & (inv_L < 0.)
+        su, sv, sw, tu, tv, tw, grad = (np.zeros(n) for _ in range(7))
+        # Freeze the profile below 1 cm AGL to regularize the surface singularity;
+        # the derivative is zero there, consistent with this extension.
+        zm = np.maximum(z, 0.01)
+        if np.any(neutral):
+            i = neutral
+            corr = zm[i] / ust[i]
+            su[i] = 0.01 + 2. * ust[i] * np.exp(-3e-4 * corr)
+            raw = 1.3 * ust[i] * np.exp(-2e-4 * corr)
+            sw[i] = sv[i] = raw + 0.01
+            grad[i] = -2e-4 * raw / ust[i]
+            tu[i] = tv[i] = tw[i] = 0.5 * zm[i] / sw[i] / (1. + 1.5e-3 * corr)
+        if np.any(stable):
+            i = stable
+            eta = np.minimum(zm[i] / h[i], 1.)
+            su[i] = 0.01 + 2. * ust[i] * (1. - eta)
+            sw[i] = sv[i] = 0.01 + 1.3 * ust[i] * (1. - eta)
+            grad[i] = -1.3 * ust[i] / h[i]
+            tu[i] = 0.15 * h[i] / su[i] * np.sqrt(eta)
+            tv[i] = 0.467 * tu[i]
+            tw[i] = 0.1 * h[i] / sw[i] * eta**0.8
+        if np.any(unstable):
+            i = unstable
+            eta = np.minimum(zm[i] / h[i], 1.)
+            su[i] = sv[i] = 0.01 + ust[i] * np.cbrt(12. - 0.5 * h[i] * inv_L[i])
+            wstar2 = np.cbrt(9.80665 * h[i] * H[i] / (temp[i] * rho_surf[i] * 1005.0))**2
+            raw = np.sqrt(1.2 * wstar2 * (1. - 0.9 * eta) * eta**(2./3.)
+                          + (1.8 - 1.4 * eta) * ust[i]**2)
+            sw[i] = raw + 0.01
+            grad[i] = (-1.4 * ust[i]**2 + wstar2 * (0.8 * eta**(-1./3.) - 1.8 * eta**(2./3.))) / (2. * raw * h[i])
+            tu[i] = tv[i] = 0.15 * h[i] / su[i]
+            abs_z_over_L = zm[i] * np.abs(inv_L[i])
+            tw[i] = np.where(abs_z_over_L < 1.,
+                             0.1 * zm[i] / (sw[i] * (0.55 - 0.38 * np.minimum(abs_z_over_L, 1.))),
+                             np.where(eta < 0.1, 0.59 * zm[i] / sw[i],
+                                      0.15 * h[i] / sw[i] * (-np.expm1(-5. * eta))))
+        grad[in_bl & (z < 0.01)] = 0.
+        tu[in_bl] = np.maximum(tu[in_bl], 10.)
+        tv[in_bl] = np.maximum(tv[in_bl], 10.)
+        tw[in_bl] = np.maximum(tw[in_bl], 30.)
 
-    # --- BOUNDARY LAYER (Hanna-like / FLEXPART-inspired) ---
-    # Apply Hanna (1982) equations only to boundary layer particles
-    # Also use the adjusted parameters from FLEXPART v6.2 (https://folk.nilu.no/~andreas/flexpart/flexpart62.pdf)
-    # Masks inside BL and stable/neutral/unstable subsets
-    mask_stable = in_bl & stable_flag
-    mask_neutral = in_bl & neutral_flag
-    mask_unstable = in_bl & unstable_flag
-
-    # Stable
-    if np.any(mask_stable):
-        idx = np.where(mask_stable)[0]
-        z_m = z[idx]
-        h_m = pblh[idx]
-        ustar_m = np.maximum(ustar[idx], 1e-3)
-        # horizontal std devs (empirical)
-        sigma_u[idx] = 2.0 * ustar_m * (1.0 - z_m / h_m)
-        sigma_v[idx] = 1.3 * ustar_m * (1.0 - z_m / h_m)
-        sigma_w[idx] = sigma_v[idx].copy()
-        dsigwdz[idx] = -1.3 * ustar_m / h_m
-        # Analytic dσ_w/dz: Hanna stable (FLEXPART hanna(), dsigwdz=-1.3*ust/h)
-        dsigwdz[idx] = -1.3 * ustar_m / h_m
-        mult = np.sqrt(h_m * z_m)
-        tau_u[idx] = 0.15 * mult / np.maximum(sigma_u[idx], 1e-3)
-        tau_v[idx] = 0.07 * mult / np.maximum(sigma_v[idx], 1e-3)
-        tau_w[idx] = 0.10 * mult / np.maximum(sigma_w[idx], 1e-3)
-
-    # Neutral
-    if np.any(mask_neutral):
-        idx = np.where(mask_neutral)[0]
-        z_m = z[idx]
-        ustar_m = np.maximum(ustar[idx], 1e-3)
-        f_m = f_all[idx]
-        # decaying factor with rotation (empirical)
-        exp_u = np.exp(-3.0 * f_m * z_m / ustar_m)
-        exp_v = np.exp(-2.0 * f_m * z_m / ustar_m)
-        sigma_u[idx] = 2.0 * ustar_m * exp_u
-        sigma_v[idx] = 1.3 * ustar_m * exp_v
-        sigma_w[idx] = sigma_v[idx].copy()
-        dsigwdz[idx] = -2e-4 * sigma_w[idx]
-        # Analytic dσ_w/dz: Hanna neutral (FLEXPART hanna(), dsigwdz=-2e-4*sigw)
-        dsigwdz[idx] = -2e-4 * sigma_w[idx]
-        # timescales: use typical neutral scaling (pblh fallback if available)
-        h_m = np.maximum(pblh[idx], np.maximum(z_m*2.0, 1.0))  # avoid zero pblh
-        neutral_denom = np.maximum(1.0 + 15.0 * h_m * f_m / ustar_m, 1.0)  # floor at 1 to prevent tau → 0
-        tau_u[idx] = 0.5 * h_m / np.maximum(sigma_u[idx], 1e-3) / neutral_denom
-        tau_v[idx] = tau_u[idx].copy()
-        tau_w[idx] = tau_u[idx].copy()
-
-    # Unstable
-    if np.any(mask_unstable):
-        idx = np.where(mask_unstable)[0]
-        h_m = pblh[idx]
-        ustar_m = np.maximum(ustar[idx], 1e-3)
-        absL = np.maximum(np.abs(L[idx]), 1e-6)
-        h_over_absL = np.minimum(h_m / absL, 20.0)
-        # empirical horizontal sigma (kept as in your code)
-        sigma_u[idx] = ustar_m * (12.0 + h_over_absL / 2.0)**(1.0/3.0)
-        sigma_v[idx] = sigma_u[idx].copy()
-        # convective velocity scale w_*
-        # ensure H and rho are valid for these indices
-        H_idx = H[idx]
-        rho_idx = rho_surf[idx]
-        # protect sign: w_star uses upward positive H; negative H -> set small w*
-        w_star = np.where(H_idx > 0,
-                          (g * h_m * H_idx / (T_surface[idx] * rho_idx * cp + eps))**(1.0/3.0),
-                          1e-3)
-        z_over_h = np.maximum(z[idx] / h_m, 1e-6)
-        # empirical vertical sigma
-        sigma_w[idx] = w_star * np.sqrt(np.maximum(0.0, 1.2*(1.0 - 0.9 * z_over_h) * z_over_h**(2.0/3.0) + \
-                                                   (1.8 - 1.4*z_over_h) * ustar_m))
-        # Analytic dσ_w/dz from Hanna (FLEXPART turbulence_mod.f90, hanna() routine)
-        dsigwdz[idx] = 0.5 / (np.maximum(sigma_w[idx], 1e-6) * h_m) * (
-            -1.4 * ustar_m**2 + w_star**2 * (
-                0.8 * np.maximum(z_over_h, 1e-3)**(-1.0/3.0) - 1.8 * z_over_h**(2.0/3.0)
-            )
-        )
-        # Analytic dσ_w/dz: Hanna unstable (FLEXPART hanna(), dsigwdz=0.5/sigw/h*(...))
-        dsigwdz[idx] = 0.5 / (np.maximum(sigma_w[idx], 1e-6) * h_m) * (
-            -1.4 * ustar_m**2 + w_star**2 * (
-                0.8 * np.maximum(z_over_h, 1e-3)**(-1.0/3.0) - 1.8 * z_over_h**(2.0/3.0)
-            )
-        )
-        # tau horizontal ~ 0.15*h/sigma_u
-        tau_u[idx] = 0.15 * h_m / np.maximum(sigma_u[idx], 1e-3)
-        tau_v[idx] = tau_u[idx].copy()
-        # tau_w: piecewise rules (cleaned up)
-        # near-surface small z/h:
-        z_m = z[idx]
-        z0_m = z0[idx]
-        L_m = L[idx]
-        z_minus_z0 = z_m - z0_m  # This is z - z0, as in the formula
-
-        # Near-surface layer (z/h < 0.1)
-        near_surface = z_over_h < 0.1
-
-        # Split into two conditions based on z - z0 > -L
-        condition_met = near_surface & (z_minus_z0 > -L_m)  # Use special formula
-        condition_not_met = near_surface & (z_minus_z0 <= -L_m)  # Use simple formula
-
-        # Special near-surface formula: z - z0 > -L
-        if np.any(condition_met):
-            idx_special = idx[condition_met]
-            z_special = z_m[condition_met]
-            z0_special = z0_m[condition_met]
-            L_special = L_m[condition_met]
-            z_minus_z0_special = z_special - z0_special
-            sigma_w_special = sigma_w[idx_special]
-            
-            # Protect from division by zero
-            L_safe = np.where(np.abs(L_special) < eps, eps, L_special)
-            denom_factor = 0.55 - 0.38 * z_minus_z0_special / L_safe
-            denom_factor = np.maximum(denom_factor, 0.1)  # Avoid negative/zero denominators
-            
-            tau_w[idx_special] = 0.1 * z_special / (np.maximum(sigma_w_special, 1e-3) * denom_factor)
-
-        # Simple formula for near-surface when condition not met
-        if np.any(condition_not_met):
-            idx_simple = idx[condition_not_met]
-            tau_w[idx_simple] = 0.59 * z_m[condition_not_met] / np.maximum(sigma_w[idx_simple], 1e-3)
-
-        # Mid-layer (z/h >= 0.1)
-        mid_mask = z_over_h >= 0.1
-        if np.any(mid_mask):
-            idx_mid = idx[mid_mask]
-            tau_w[idx_mid] = 0.15 * z_m[mid_mask] / np.maximum(sigma_w[idx_mid], 1e-3) * \
-                            (1.0 - np.exp(-5.0 * z_over_h[mid_mask]))
-
-    # --- FREE TROPOSPHERE ---
-    # Use Brown 1973 formulation, explained in Mirza et al., https://doi.org/10.1002/qj.4681
-    if np.any(above_bl):
-        idx_ft = np.where(above_bl)[0]
-
-        # horizontal defaults (NAME-like)
-        sigma_u[idx_ft] = 0.5
-        sigma_v[idx_ft] = 0.5
-        tau_u[idx_ft] = 300.0
-        tau_v[idx_ft] = 300.0
-        tau_w[idx_ft] = 100.0
-
-        # shear-based vertical variance proxy (physically consistent units: m/s)
-        # Extract arrays from xarray-like objects
-        u_arr = np.asarray(u_3d.values if hasattr(u_3d, 'values') else u_3d)
-        v_arr = np.asarray(v_3d.values if hasattr(v_3d, 'values') else v_3d)
-        z_arr = np.asarray(height_3d.values if hasattr(height_3d, 'values') else height_3d)
-
-        if lev_coords is None:
-            if hasattr(u_3d, 'coords') and 'lev' in u_3d.coords:
-                lev_coords_arr = np.asarray(u_3d.coords['lev'].values)
-            else:
-                lev_coords_arr = np.arange(u_arr.shape[0], dtype=float)
+    if np.any(~in_bl):
+        # Without geographic coordinates Coriolis uses the sampled particle
+        # latitude, which can change even within the same model column.
+        if lat_coords is None or lon_coords is None:
+            column_cache = None
+        i = np.flatnonzero(~in_bl)
+        u, v = as_grid(u_3d), as_grid(v_3d)
+        ny, nx = u.shape[1:]
+        # Work once per occupied column, independent of pressure or layer labels.
+        locations, inverse = np.unique(y_idx[i] * nx + x_idx[i], return_inverse=True)
+        yy, xx = locations // nx, locations % nx
+        zz = heights[:, yy, xx].astype(float)
+        if column_cache is not None:
+            if not column_cache:
+                column_cache['valid'] = np.zeros((ny, nx), dtype=bool)
+                column_cache['sigma'] = np.empty(heights.shape, dtype=float)
+            missing = ~column_cache['valid'][yy, xx]
         else:
-            lev_coords_arr = np.asarray(lev_coords)
-
-        if x_coords is None:
-            if hasattr(u_3d, 'coords') and 'x' in u_3d.coords:
-                x_coords_arr = np.asarray(u_3d.coords['x'].values)
+            missing = np.ones(len(locations), dtype=bool)
+        if np.any(missing):
+            my, mx = yy[missing], xx[missing]
+            if lat_coords is None or lon_coords is None:
+                _, first = np.unique(inverse, return_index=True)
+                column_lat = lat[i[first]][missing]
             else:
-                x_coords_arr = np.arange(u_arr.shape[2], dtype=float)
-        else:
-            x_coords_arr = np.asarray(x_coords)
-
-        if y_coords is None:
-            if hasattr(u_3d, 'coords') and 'y' in u_3d.coords:
-                y_coords_arr = np.asarray(u_3d.coords['y'].values)
+                column_lat = None
+            calculated = _free_tropospheric_sigma_columns(
+                u, v, heights, my, mx, norm_depth_m,
+                lat_coords, lon_coords, x_coords, y_coords, column_lat)
+            if column_cache is not None:
+                column_cache['sigma'][:, my, mx] = calculated
+                column_cache['valid'][my, mx] = True
             else:
-                y_coords_arr = np.arange(u_arr.shape[1], dtype=float)
-        else:
-            y_coords_arr = np.asarray(y_coords)
-
-        # build masked arrays per ft particle
-        # Ensure p_part units correspond to lev_coords; find nearest level per FT particle
-        p_mask = p_part[idx_ft]
-        # find nearest lev index for each particle (handle shapes carefully)
-        # produce (nlev, n_ft) diff and argmin along axis=0
-        diffs = np.abs(lev_coords_arr[:, None] - p_mask[None, :])
-        lev_inds_rel = np.argmin(diffs, axis=0)
-        lev_inds = np.clip(lev_inds_rel, 1, u_arr.shape[0]-2)
-
-        # safe xy indices
-        x_safe = np.clip(x_idx[idx_ft], 1, u_arr.shape[2]-2)
-        y_safe = np.clip(y_idx[idx_ft], 1, u_arr.shape[1]-2)
-
-        # compute finite-difference horizontal derivatives at the particle level
-        dx = np.maximum(2.0 * (x_coords_arr[1] - x_coords_arr[0]), 1e-6)
-        dy = np.maximum(2.0 * (y_coords_arr[1] - y_coords_arr[0]), 1e-6)
-        dudx = (u_arr[lev_inds, y_safe, x_safe+1] - u_arr[lev_inds, y_safe, x_safe-1]) / dx
-        dudy = (u_arr[lev_inds, y_safe+1, x_safe] - u_arr[lev_inds, y_safe-1, x_safe]) / dy
-        dvdx = (v_arr[lev_inds, y_safe, x_safe+1] - v_arr[lev_inds, y_safe, x_safe-1]) / dx
-        dvdy = (v_arr[lev_inds, y_safe+1, x_safe] - v_arr[lev_inds, y_safe-1, x_safe]) / dy
-
-        # vorticity/stretch metrics
-        flat_local = np.maximum(np.abs(2.0 * omega_rot * np.sin(np.deg2rad(latitude[idx_ft]))), 1e-6)
-        zeta_a = dvdx - dudy + flat_local
-        D_shear = dudy + dvdx
-        D_stretch = dudx - dvdy
-        Phi = np.maximum(np.sqrt(0.3 * zeta_a**2 + D_shear**2 + D_stretch**2), 1e-8)
-
-        # vertical shear: two-level difference around lev_inds
-        km = lev_inds - 1
-        kp = lev_inds + 1
-        speed_km = np.sqrt(u_arr[km, y_safe, x_safe]**2 + v_arr[km, y_safe, x_safe]**2)
-        speed_kp = np.sqrt(u_arr[kp, y_safe, x_safe]**2 + v_arr[kp, y_safe, x_safe]**2)
-        delta_V = np.abs(speed_kp - speed_km)
-        dz = np.maximum(np.abs(z_arr[kp, y_safe, x_safe] - z_arr[km, y_safe, x_safe]), 1e-3)
-        # normalize to typical depth scale
-        delta_V_norm = delta_V * (norm_depth_m / dz)
-
-        epsilon = np.clip((Phi * delta_V_norm**2) / 24.0, 1e-6, 1.0)
-        sigma_w[idx_ft] = np.sqrt(epsilon * tau_w[idx_ft])
-
-        # Compute dsigwdz numerically for FT particles (needed for well-mixed drift correction).
-        # Evaluate sigma_w at levels km and kp using the same Brown formula, then central-difference.
-        speed_k0 = np.sqrt(u_arr[lev_inds, y_safe, x_safe]**2 + v_arr[lev_inds, y_safe, x_safe]**2)
-        kmm = np.clip(lev_inds - 2, 0, u_arr.shape[0] - 1)
-        kpp = np.clip(lev_inds + 2, 0, u_arr.shape[0] - 1)
-        speed_kmm = np.sqrt(u_arr[kmm, y_safe, x_safe]**2 + v_arr[kmm, y_safe, x_safe]**2)
-        speed_kpp = np.sqrt(u_arr[kpp, y_safe, x_safe]**2 + v_arr[kpp, y_safe, x_safe]**2)
-
-        delta_V_down = np.abs(speed_k0 - speed_kmm)
-        dz_down = np.maximum(np.abs(z_arr[lev_inds, y_safe, x_safe] - z_arr[kmm, y_safe, x_safe]), 1e-3)
-        epsilon_down = np.clip((Phi * (delta_V_down * (norm_depth_m / dz_down))**2) / 24.0, 1e-6, 1.0)
-        sigma_w_down = np.sqrt(epsilon_down * tau_w[idx_ft])
-
-        delta_V_up = np.abs(speed_kpp - speed_k0)
-        dz_up = np.maximum(np.abs(z_arr[kpp, y_safe, x_safe] - z_arr[lev_inds, y_safe, x_safe]), 1e-3)
-        epsilon_up = np.clip((Phi * (delta_V_up * (norm_depth_m / dz_up))**2) / 24.0, 1e-6, 1.0)
-        sigma_w_up = np.sqrt(epsilon_up * tau_w[idx_ft])
-
-        dz_cent = np.maximum(np.abs(z_arr[kp, y_safe, x_safe] - z_arr[km, y_safe, x_safe]), 1e-3)
-        dsigwdz[idx_ft] = (sigma_w_up - sigma_w_down) / dz_cent
+                sigma_column = calculated
+        if column_cache is not None:
+            sigma_column = column_cache['sigma'][:, yy, xx]
+        sw[i], grad[i] = _sample_column(sigma_column, zz, z[i], inverse)
+        su[i] = sv[i] = 0.5
+        tu[i] = tv[i] = 300.
+        tw[i] = 100.
+    return su**2, sv**2, sw**2, tu, tv, tw, grad
 
 
-    # --- final clipping and consistency ---
-    # reasonable bounds (std dev: m/s)
-    sigma_u = np.clip(sigma_u, 1e-3, 50.0)
-    sigma_v = np.clip(sigma_v, 1e-3, 50.0)
-    sigma_w = np.clip(sigma_w, 1e-4, 20.0)
-
-    # Ensure minimum sigma_w in upper PBL does not go too small
-    sigma_w = np.where((z/pblh) > 0.8, np.maximum(sigma_w, 0.3), sigma_w)
-
-    # timescale bounds (s)
-    tau_u = np.clip(tau_u, 1.0, 72000.0)
-    tau_v = np.clip(tau_v, 1.0, 72000.0)
-    tau_w = np.clip(tau_w, 1.0, 72000.0)
-
-    # return variances (σ²) to match your earlier API + timescales
-    return sigma_u**2, sigma_v**2, sigma_w**2, tau_u, tau_v, tau_w, dsigwdz
+def _free_tropospheric_sigma_columns(u, v, heights, yy, xx, norm_depth_m,
+                                    lat_coords, lon_coords, x_coords, y_coords,
+                                    column_lat):
+    """Height-dependent FT sigma for previously unvisited met columns."""
+    ny, nx = u.shape[1:]
+    zz, uc, vc = (a[:, yy, xx].astype(float) for a in (heights, u, v))
+    xm, xp = np.maximum(xx - 1, 0), np.minimum(xx + 1, nx - 1)
+    ym, yp = np.maximum(yy - 1, 0), np.minimum(yy + 1, ny - 1)
+    if lat_coords is not None and lon_coords is not None:
+        lats, lons = np.asarray(lat_coords), np.asarray(lon_coords)
+        dx = 6371000. * np.cos(np.deg2rad(lats[yy])) * np.deg2rad(lons[xp] - lons[xm])
+        dy = 6371000. * np.deg2rad(lats[yp] - lats[ym])
+        f = 2. * 7.2921159e-5 * np.sin(np.deg2rad(lats[yy]))
+    else:
+        xc = np.arange(nx, dtype=float) if x_coords is None else np.asarray(x_coords)
+        yc = np.arange(ny, dtype=float) if y_coords is None else np.asarray(y_coords)
+        dx, dy = xc[xp] - xc[xm], yc[yp] - yc[ym]
+        f = 2. * 7.2921159e-5 * np.sin(np.deg2rad(column_lat))
+    def diff(a, b, distance):
+        return np.divide(a - b, distance, out=np.zeros_like(a, dtype=float), where=np.abs(distance) > 1e-8)
+    dudx = diff(u[:, yy, xp], u[:, yy, xm], dx)
+    dudy = diff(u[:, yp, xx], u[:, ym, xx], dy)
+    dvdx = diff(v[:, yy, xp], v[:, yy, xm], dx)
+    dvdy = diff(v[:, yp, xx], v[:, ym, xx], dy)
+    phi = np.sqrt(0.3 * (dvdx - dudy + f)**2 + (dudy + dvdx)**2 + (dudx - dvdy)**2)
+    shear2 = _column_gradient(uc, zz)**2 + _column_gradient(vc, zz)**2
+    dissipation = np.clip(phi * shear2 * norm_depth_m**2 / 24., 1e-6, 1.)
+    return np.sqrt(100. * dissipation)
 
 
 def calculate_mesoscale_turbulence(x_indices, y_indices, z_current,
@@ -461,21 +353,19 @@ def calculate_drift_correction_hanna(
     x_indices, y_indices, lev_indices,
     height_vals, rho_vals,
     u_3d, 
-    sigma2_w, dsigwdz, in_bl,
+    sigma2_w, dsigwdz, in_bl, w_turb,
     eps=np.float32(1e-8)
 ):
     """
-    Drift correction: analytic for BL particles, density-gradient only for FT.
+    Thomson well-mixed drift correction for the vertical turbulent velocity.
 
-    BL (in_bl=True):
-        drift = 2*sigma_w*dsigwdz + sigma_w^2 * drho/dz / rho
-        dsigwdz is the analytic Hanna derivative returned by
-        calculate_turbulence_at_particles — no grid reconstruction needed.
+    The returned correction is
+        0.5 * (1 + w'^2/sigma_w^2) * d(sigma_w^2)/dz
+        + sigma_w^2 / rho * d(rho)/dz.
 
-    FT (in_bl=False):
-        drift = sigma_w^2 * drho/dz / rho
-        sigma_w gradient is neglected above the PBL, consistent with
-        FLEXPART's constant-diffusivity above-PBL treatment.
+    ``w_turb`` uses the sign convention of the backward model's vertical
+    displacement (the correction therefore has the same sign as the forward
+    Thomson correction). ``dsigwdz`` is d(sigma_w)/dz.
 
     Returns: drift per particle (N,), float32
     """
@@ -485,57 +375,24 @@ def calculate_drift_correction_hanna(
     sigma2_w  = np.asarray(sigma2_w, dtype=np.float32)
     dsigwdz   = np.asarray(dsigwdz,  dtype=np.float32)
     in_bl     = np.asarray(in_bl,    dtype=bool)
+    w_turb    = np.asarray(w_turb,   dtype=np.float32)
 
-    u_vals     = np.asarray(u_3d.values if hasattr(u_3d, 'values') else u_3d)
+    u_vals     = as_grid(u_3d)
     L_lev, Ny, Nx = u_vals.shape
-    height_arr = np.asarray(height_vals.values if hasattr(height_vals, 'values') else height_vals)
-    rho_arr    = np.asarray(rho_vals.values    if hasattr(rho_vals,    'values') else rho_vals)
+    height_arr = as_grid(height_vals)
+    rho_arr    = as_grid(rho_vals)
 
     k_m = np.maximum(k - 1, 0)
     k_p = np.minimum(k + 1, L_lev - 1)
-    drift = np.zeros(len(x_indices), dtype=np.float32)
-
-    # --- BL: analytic sigma_w gradient + density correction ---
-    if np.any(in_bl):
-        ib   = np.where(in_bl)[0]
-        kb   = k[ib];  km_b = k_m[ib];  kp_b = k_p[ib]
-        yb   = y_indices[ib];  xb = x_indices[ib]
-
-        rho_k  = rho_arr[kb,   yb, xb]
-        rho_km = rho_arr[km_b, yb, xb]
-        rho_kp = rho_arr[kp_b, yb, xb]
-        z_km   = height_arr[km_b, yb, xb]
-        z_kp   = height_arr[kp_b, yb, xb]
-
-        dz = z_kp - z_km
-        dz = np.where(np.abs(dz) < eps, np.sign(dz) * eps + (dz == 0) * eps, dz)
-        drho_dz = (rho_kp - rho_km) / dz
-
-        sw = np.sqrt(np.maximum(sigma2_w[ib], eps))
-        drift[ib] = (2.0 * sw * dsigwdz[ib]
-                     + sigma2_w[ib] * drho_dz / np.maximum(rho_k, eps)).astype(np.float32)
-
-    # --- FT: full well-mixed correction (sigma_w gradient + density gradient) ---
-    if np.any(~in_bl):
-        ift  = np.where(~in_bl)[0]
-        kf   = k[ift];  km_f = k_m[ift];  kp_f = k_p[ift]
-        yf   = y_indices[ift];  xf = x_indices[ift]
-
-        rho_k_ft  = rho_arr[kf,   yf, xf]
-        rho_km_ft = rho_arr[km_f, yf, xf]
-        rho_kp_ft = rho_arr[kp_f, yf, xf]
-        z_km_ft   = height_arr[km_f, yf, xf]
-        z_kp_ft   = height_arr[kp_f, yf, xf]
-
-        dz_ft = z_kp_ft - z_km_ft
-        dz_ft = np.where(np.abs(dz_ft) < eps,
-                         np.sign(dz_ft) * eps + (dz_ft == 0) * eps, dz_ft)
-        drho_dz_ft = (rho_kp_ft - rho_km_ft) / dz_ft
-
-        sw_ft = np.sqrt(np.maximum(sigma2_w[ift], eps))
-        drift[ift] = (2.0 * sw_ft * dsigwdz[ift]
-                      + sigma2_w[ift] * drho_dz_ft
-                      / np.maximum(rho_k_ft, eps)).astype(np.float32)
+    # Both BL and FT use the same analytic sigma and density correction.
+    rho_k = rho_arr[k, y_indices, x_indices]
+    dz = height_arr[k_p, y_indices, x_indices] - height_arr[k_m, y_indices, x_indices]
+    dz = np.where(np.abs(dz) < eps, np.sign(dz) * eps + (dz == 0) * eps, dz)
+    drho_dz = (rho_arr[k_p, y_indices, x_indices] - rho_arr[k_m, y_indices, x_indices]) / dz
+    sigma2 = np.maximum(sigma2_w, eps)
+    velocity_factor = 1.0 + w_turb**2 / sigma2
+    drift = (velocity_factor * np.sqrt(sigma2) * dsigwdz
+             + sigma2 * drho_dz / np.maximum(rho_k, eps)).astype(np.float32)
 
     return drift
 

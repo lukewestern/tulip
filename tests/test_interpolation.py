@@ -251,6 +251,34 @@ def test_bilinear_interpolation_reproduces_linear_plane_exactly():
     assert out[0] == pytest.approx(2.0 * 0.25 + 3.0 * 0.75 + 5.0)
 
 
+def test_bilinear_interpolation_supports_descending_coordinates():
+    lat = np.array([1.0, 0.0])
+    lon = np.array([1.0, 0.0])
+    field = np.array([[10.0, 7.0], [8.0, 5.0]])
+
+    lat_idx0, lat_idx1, lat_w = get_bilinear_indices_and_weights(
+        values=np.array([0.75]),
+        coords=lat,
+        coord_min=0.0,
+        coord_max=1.0,
+        n_coords=2,
+    )
+    lon_idx0, lon_idx1, lon_w = get_bilinear_indices_and_weights(
+        values=np.array([0.25]),
+        coords=lon,
+        coord_min=0.0,
+        coord_max=1.0,
+        n_coords=2,
+    )
+
+    out = bilinear_interpolate_2d(field, lat_idx0, lat_idx1, lon_idx0, lon_idx1, lat_w, lon_w)
+    assert np.array_equal(lat_idx0, np.array([0]))
+    assert np.array_equal(lat_idx1, np.array([1]))
+    assert lat_w[0] == pytest.approx(0.25)
+    assert lon_w[0] == pytest.approx(0.75)
+    assert out[0] == pytest.approx(7.25)
+
+
 def test_bilinear_interpolation_constant_field_stays_constant():
     field = np.ones((2, 2), dtype=float) * 42.0
 
@@ -427,7 +455,7 @@ def test_interpolate_met_to_particle_locations_bilinear_path():
     )
 
     assert np.array_equal(y_indices, np.array([0]))
-    assert np.array_equal(x_indices, np.array([0]))
+    assert np.array_equal(x_indices, np.array([1]))
     assert np.array_equal(lev_indices, np.array([1]))
     assert u_vals_interp[0] == pytest.approx(112.5)
     assert v_vals_interp[0] == pytest.approx(113.5)
@@ -439,3 +467,56 @@ def test_interpolate_met_to_particle_locations_bilinear_path():
     assert surface_roughness_particles[0] == pytest.approx(0.225)
     assert T_surface[0] == pytest.approx(282.5)
     assert pblh_at_particles[0] == pytest.approx(225.0)
+
+
+def test_model_layer_labels_are_preserved_when_loading(monkeypatch):
+    import xarray as xr
+    import tulip.meteorology as meteorology
+    t = np.array(['2020-01-07T00:00', '2020-01-07T03:00'], dtype='datetime64[ns]')
+    xyz = (len(t), 3, 2, 2)
+    surface_shape = (len(t), 2, 2)
+    ds = xr.Dataset({key: (('time', 'lev', 'lat', 'lon'), np.ones(xyz) * value)
+                     for key, value in dict(U=1., V=0., OMEGA=0., T=290., H=1000., PL=90000.).items()},
+                    coords=dict(time=t, lev=[1, 2, 3], lat=[0., 1.], lon=[0., 1.]))
+    for key, value in dict(PS=100000., PHIS=0.).items():
+        ds[key] = (('time', 'lat', 'lon'), np.full(surface_shape, value))
+    ds.lev.attrs.update(units='layer', coordinate='eta')
+    surf = xr.Dataset({key: (('time', 'lat', 'lon'), np.full(surface_shape, value))
+                       for key, value in dict(PBLH=1000., USTAR=.3, HFLUX=0., Z0M=.1, TLML=290.).items()},
+                      coords=dict(time=t, lat=[0., 1.], lon=[0., 1.]))
+    monkeypatch.setattr(meteorology, 'open_met_file', lambda name: ds if 'Nv' in name else surf)
+    cache = MetDataCache('', 'inst3_Nv.', 'flx.', 0., 1., 0., 1.)
+    cache._load_data_for_date('20200107')
+    np.testing.assert_array_equal(cache.coordinate_cache['lev1d'], [1, 2, 3])
+
+
+@pytest.mark.parametrize('when', ['2020-01-07T00:00', '2020-01-07T01:30', '2020-01-07T03:00'])
+def test_temporal_interpolation_supplies_pressure_surface_motion(monkeypatch, when):
+    data = _make_met_day(['2020-01-07T00:00', '2020-01-07T03:00'],
+                         ['2020-01-07T00:00', '2020-01-07T03:00'], [0., 0.], [1000., 1000.])
+    z = np.array([5000., 1000., 50.])[None, :, None, None]
+    data['H_data'] = z + np.array([0., 108.])[:, None, None, None]
+    data['PL_data'] = np.broadcast_to(100000. - 1.2 * 9.81 * z, (2, 3, 1, 1)).copy()
+    for key, value in dict(u_data=0., v_data=0., omega_data=0., T_data=290.).items():
+        data[key] = np.full((2, 3, 1, 1), value)
+    cache = MetDataCache('', '', '', 0., 1., 0., 1.)
+    cache.coordinate_cache = dict(lat2d=np.zeros((1, 1)), lon2d=np.zeros((1, 1)))
+    monkeypatch.setattr(cache, '_load_data_for_date', lambda date: data)
+    fields = cache.get_interpolated_data(np.datetime64(when))
+    w = cache.get_vertical_velocity(np.datetime64(when), fields)
+    np.testing.assert_allclose(w, .01, rtol=1e-6)
+
+
+@pytest.mark.parametrize('mode', ['nearest', 'bilinear'])
+def test_mean_vertical_velocity_obeys_impermeable_surface(mode):
+    from tulip.utils import create_spatial_lookup_cache
+    z = np.array([1000., 100.])[:, None, None]
+    field = np.ones_like(z)
+    surface = np.ones((1, 1))
+    coords = np.zeros((1, 1))
+    cache = create_spatial_lookup_cache(field, coords, coords)
+    out = _interpolate_met_to_particle_locations(mode, cache, np.zeros(3), np.zeros(3),
+        np.array([0., 25., 100.]), field, field, field, field * 290., z, field * 90000.,
+        surface * 500., surface * .3, surface * 290., surface, surface * .1,
+        vertical_velocity=True)
+    np.testing.assert_allclose(out[6], [0., .25, 1.])

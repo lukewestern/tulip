@@ -2,144 +2,79 @@
 
 import numpy as np
 
-def pbl_boundary_interaction(z, w_turb, pblh, sigma_w_below, dt,
-                                              sigma_w_ft=0.25, handle_pbl_jump="fixed_ratio"):
+
+def pbl_boundary_interaction(
+    z, w_turb, pblh, sigma_w_below, sigma_w_above, dt
+):
+    """Apply Thomson et al.'s Gaussian flux mapping at a fixed PBL interface.
+
+    The turbulent displacement is split at the crossing time so the mapped
+    velocity applies only on the far side of the interface. Mean vertical
+    advection is intentionally handled separately by the caller.
     """
-    Thomson et al. (1997) Gaussian PBL-top interaction using critical velocity approach.
-    
-    Full implementation with critical velocity criterion and flux-conserving transmission.
-    Particles transmit only if incident velocity magnitude exceeds critical velocity.
-    Handles discontinuous PBL height jumps by either fixing w/sigma_w or resampling.
-    
-    Inputs:
-      z              : particle height AGL (m)
-      w_turb         : turbulent vertical velocity (m/s)
-      pblh           : PBL height (m)
-      sigma_w_below  : std of vertical velocity in PBL (m/s)
-      dt             : timestep (s)
-      sigma_w_ft     : std of vertical velocity in free troposphere (m/s, default 0.25)
-      handle_pbl_jump : "fixed_ratio" keeps w/sigma_w constant (adiabatic);
-                        "resample" redraws w from new distribution (mixes)
-      
-    Returns:
-      w_new  : updated turbulent vertical velocity (m/s)
-      crossed : boolean array (True if particle transmitted across PBL top this step)
-      
-    References:
-      Thomson, D. J., et al. (1997). Treatment of interactions between separating streams
-      and their surroundings in Gaussian-plume models. J. Appl. Meteor., 36, 1284–1295.
-      The critical velocity approach ensures flux conservation via equation (2)-(5).
-    """
-    z = np.asarray(z, dtype=float)
-    w = np.asarray(w_turb, dtype=float)
-    h = np.asarray(pblh, dtype=float)
-    sw_below = np.asarray(sigma_w_below, dtype=float)
-    sw_above = np.asarray(sigma_w_ft, dtype=float)  # Use FT value as upper interface
-    
-    # Ensure shapes align
-    sw_below = np.broadcast_to(sw_below, w.shape)
-    sw_above = np.broadcast_to(sw_above, w.shape)
-    
-    # Avoid division by zero
-    sw_below_safe = np.maximum(sw_below, 1e-6)
-    sw_above_safe = np.maximum(sw_above, 1e-6)
-    
-    # Initialize outputs
-    w_new = w.copy()
-    crossed = np.zeros_like(w, dtype=bool)
-    
-    # Particles crossing from below (upward crossers)
-    upward_crossing = (z <= h) & ((z + w * dt) > h)
-    
-    if np.any(upward_crossing):
-        # Critical velocity condition: 
-        # w_c = sigma_w_below * sqrt(|log(sigma_w_above^2 / sigma_w_below^2)|)
-        # Particles transmit if |w| >= w_c
-        
-        sigma_ratio_sq = (sw_above_safe / sw_below_safe) ** 2
-        
-        # Only compute critical velocity when sigma_above < sigma_below
-        # (otherwise all particles transmit)
-        has_critical = sigma_ratio_sq < 1.0
-        w_critical = np.zeros_like(w)
-        w_critical[has_critical] = sw_below_safe[has_critical] * np.sqrt(
-            -np.log(sigma_ratio_sq[has_critical])
+    z, w, h, sigma_below, sigma_above, duration = np.broadcast_arrays(
+        np.asarray(z, dtype=float),
+        np.asarray(w_turb, dtype=float),
+        np.asarray(pblh, dtype=float),
+        np.asarray(sigma_w_below, dtype=float),
+        np.asarray(sigma_w_above, dtype=float),
+        np.asarray(dt, dtype=float),
+    )
+    if np.any(duration < 0):
+        raise ValueError("dt must be non-negative")
+
+    sigma_below = np.maximum(sigma_below, 1e-6)
+    sigma_above = np.maximum(sigma_above, 1e-6)
+    z_next = z + w * duration
+    w_next = w.copy()
+    crossed = np.zeros(w.shape, dtype=bool)
+
+    upward = (z <= h) & (z_next > h)
+    downward = (z >= h) & (z_next < h)
+
+    for mask, sigma_in, sigma_out, direction in (
+        (upward, sigma_below, sigma_above, 1.0),
+        (downward, sigma_above, sigma_below, -1.0),
+    ):
+        if not np.any(mask):
+            continue
+
+        incident_w = w[mask]
+        incident_sigma = sigma_in[mask]
+        outgoing_sigma = sigma_out[mask]
+        mapped_speed_squared = outgoing_sigma**2 * (
+            (incident_w / incident_sigma) ** 2
+            + np.log((outgoing_sigma / incident_sigma) ** 2)
         )
-        
-        # Particles cross incident velocity threshold
-        can_transmit = upward_crossing & (np.abs(w) >= w_critical)
-        
-        if np.any(can_transmit):
-            if handle_pbl_jump == "fixed_ratio":
-                # Keep w/sigma_w fixed: scale transmitted velocity
-                w_ratio = w[can_transmit] / sw_below_safe[can_transmit]
-                w_new[can_transmit] = w_ratio * sw_above_safe[can_transmit]
-            elif handle_pbl_jump == "resample":
-                # Draw new velocity from above distribution
-                w_new[can_transmit] = np.random.normal(0, sw_above_safe[can_transmit])
-            
-            crossed[can_transmit] = True
-        
-        # Reflect particles below critical velocity
-        will_reflect = upward_crossing & (~can_transmit)
-        w_new[will_reflect] = -w[will_reflect]
-    
-    # Particles crossing from above (downward crossers)
-    downward_crossing = (z >= h) & ((z + w * dt) < h)
-    
-    if np.any(downward_crossing):
-        # For particles from above, use inverse ratio
-        sigma_ratio_sq = (sw_below_safe / sw_above_safe) ** 2
-        
-        # Critical velocity only applies when sigma_below < sigma_above
-        has_critical = sigma_ratio_sq < 1.0
-        w_critical = np.zeros_like(w)
-        w_critical[has_critical] = sw_above_safe[has_critical] * np.sqrt(
-            -np.log(sigma_ratio_sq[has_critical])
+        transmitted = mapped_speed_squared >= 0.0
+        outgoing_w = -incident_w
+        outgoing_w[transmitted] = direction * np.sqrt(
+            mapped_speed_squared[transmitted]
         )
-        
-        # Particles cross incident velocity threshold
-        can_transmit = downward_crossing & (np.abs(w) >= w_critical)
-        
-        if np.any(can_transmit):
-            if handle_pbl_jump == "fixed_ratio":
-                # Keep w/sigma_w fixed
-                w_ratio = w[can_transmit] / sw_above_safe[can_transmit]
-                w_new[can_transmit] = w_ratio * sw_below_safe[can_transmit]
-            elif handle_pbl_jump == "resample":
-                # Draw new velocity from below distribution
-                w_new[can_transmit] = np.random.normal(0, sw_below_safe[can_transmit])
-            
-            crossed[can_transmit] = True
-        
-        # Reflect particles below critical velocity
-        will_reflect = downward_crossing & (~can_transmit)
-        w_new[will_reflect] = -w[will_reflect]
-    
-    return w_new, crossed
+
+        crossing_time = (h[mask] - z[mask]) / incident_w
+        remaining_time = np.maximum(duration[mask] - crossing_time, 0.0)
+        z_next[mask] = h[mask] + outgoing_w * remaining_time
+        w_next[mask] = outgoing_w
+        crossed[mask] = transmitted
+
+    return z_next, w_next, crossed
 
 
 def vertical_boundary_reflection(z, w, ztop):
     """
     Reflect particles at ground and top boundaries
-    
+
     Args:
         z: particle heights (m)
         w: vertical turbulent velocities (m/s)
         ztop: top boundary height (m)
-        
+
     Returns:
         z, w: updated heights and velocities
     """
-    # Reflect at ground (elastic)
     ground_hits = z <= 0.0
     w[ground_hits] = np.abs(w[ground_hits])
     z[ground_hits] = np.abs(z[ground_hits])
-    
-    # If particle hits top, reverse vertical turbulent velocity AND reflect position
-    # Uncomment if needed:
-    # top_hits = z >= ztop
-    # w[top_hits] = -np.abs(w[top_hits])
-    # z[top_hits] = 2 * ztop - z[top_hits]
-    
+
     return z, w

@@ -1,0 +1,237 @@
+{
+  "date": "2026-12-17",
+  "six_hour": {
+    "reference": {
+      "met_dir": "/home/lwestern/agage/meteorology",
+      "met": "geosfp",
+      "start_time": "2020-01-01T09:00:00",
+      "receptor": [
+        126.3,
+        33.5,
+        17.0
+      ],
+      "bounds": [
+        10.0,
+        70.0,
+        80.0,
+        180.0
+      ],
+      "particles": 20000,
+      "hours": 6.0,
+      "mode": "nearest",
+      "max_substep": 120.0,
+      "resolution": [
+        0.352,
+        0.234
+      ],
+      "dt": 300.0,
+      "seed": 3147,
+      "profile": null,
+      "output": "/tmp/tulip-geos-reference6h-unprofiled.npz",
+      "seconds": 160.31043126096483,
+      "total": 0.6004662955318733,
+      "python": "3.13.2",
+      "numpy": "2.2.6",
+      "compiled": false,
+      "integration_steps": 36213,
+      "particle_steps": 46569845,
+      "source": "/tmp/tulip-before-acceleration-20261217/tulip/footprint.py"
+    },
+    "optimized": {
+      "met_dir": "/home/lwestern/agage/meteorology",
+      "met": "geosfp",
+      "start_time": "2020-01-01T09:00:00",
+      "receptor": [
+        126.3,
+        33.5,
+        17.0
+      ],
+      "bounds": [
+        10.0,
+        70.0,
+        80.0,
+        180.0
+      ],
+      "particles": 20000,
+      "hours": 6.0,
+      "mode": "nearest",
+      "max_substep": 120.0,
+      "resolution": [
+        0.352,
+        0.234
+      ],
+      "dt": 300.0,
+      "seed": 3147,
+      "profile": null,
+      "output": "/tmp/tulip-geos-optimized6h-unprofiled.npz",
+      "seconds": 72.33163488295395,
+      "total": 0.599480061185224,
+      "python": "3.13.2",
+      "numpy": "2.2.6",
+      "compiled": true,
+      "integration_steps": 30543,
+      "particle_steps": 46481882
+    }
+  },
+  "speedup": 2.2163252845090113,
+  "ensembles": [
+    {
+      "receptor_height_m": 17.0,
+      "seeds": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108
+      ],
+      "n_particles": 4000,
+      "hours": 1.0,
+      "met": "merra2",
+      "start_time": "2020-01-01T03:00",
+      "bounds": [
+        33.0,
+        34.0,
+        125.625,
+        126.875
+      ],
+      "receptor_lon_lat": [
+        126.25,
+        33.5
+      ],
+      "dt_s": 300.0,
+      "max_substep_s": 120.0,
+      "spatial_interp": "nearest",
+      "reference_totals": [
+        0.2008282603899034,
+        0.1975683500066859,
+        0.19971295293672603,
+        0.20018383862278327,
+        0.19855391601228828,
+        0.2033970743067057,
+        0.2026757950985945,
+        0.20058114548201278
+      ],
+      "optimized_totals": [
+        0.2008282671380278,
+        0.19756836960080357,
+        0.1998040472407298,
+        0.2001838425464466,
+        0.19855392109600387,
+        0.2033971059461367,
+        0.20274104063854528,
+        0.2005811767381308
+      ],
+      "reference_mean": 0.20043766660696247,
+      "optimized_mean": 0.20045722136810307,
+      "relative_mean_difference": 9.756031125084684e-05,
+      "mean_difference_se": 1.3021990801269564e-05,
+      "reference_mean_se": 0.0006854559923113556
+    },
+    {
+      "receptor_height_m": 500.0,
+      "seeds": [
+        101,
+        102,
+        103,
+        104,
+        105,
+        106,
+        107,
+        108
+      ],
+      "n_particles": 4000,
+      "hours": 1.0,
+      "met": "merra2",
+      "start_time": "2020-01-01T03:00",
+      "bounds": [
+        33.0,
+        34.0,
+        125.625,
+        126.875
+      ],
+      "receptor_lon_lat": [
+        126.25,
+        33.5
+      ],
+      "dt_s": 300.0,
+      "max_substep_s": 120.0,
+      "spatial_interp": "nearest",
+      "reference_totals": [
+        0.07222719113946914,
+        0.06998693566796246,
+        0.07254258844471137,
+        0.07219995716231054,
+        0.07017121389738845,
+        0.06961384192394322,
+        0.07257915321059731,
+        0.07293207907000232
+      ],
+      "optimized_totals": [
+        0.07222719498961203,
+        0.06998693776437437,
+        0.07254259064491475,
+        0.07219995941240126,
+        0.07017122020897064,
+        0.069613843621152,
+        0.07257914763680742,
+        0.07293208131042991
+      ],
+      "reference_mean": 0.07153162006454811,
+      "optimized_mean": 0.07153162194858279,
+      "relative_mean_difference": 2.6338487705366452e-08,
+      "mean_difference_se": 1.1917041315407932e-09,
+      "reference_mean_se": 0.00048043487743462486
+    }
+  ],
+  "tests": {
+    "basic_environment_passed": 126,
+    "numpy_reference_passed": 120,
+    "optional_compiled_checks_skipped": 6
+  },
+  "notes": [
+    "Reference is the working tree before this acceleration, including the earlier physics fixes and 120 s cap.",
+    "Single-core shared-machine measurements include meteorology reads and any JIT startup; no cProfile.",
+    "The six-hour total footprint differs by 0.164% for this seed; it is not a bitwise trajectory comparison.",
+    "Ensemble checks use a small regional MERRA-2 subset and do not establish atmospheric accuracy.",
+    "A complete 20-day integration has not been benchmarked."
+  ],
+  "seventy_two_hour": {
+    "met_dir": "/home/lwestern/agage/meteorology",
+    "met": "geosfp",
+    "start_time": "2020-01-01T09:00:00",
+    "receptor": [
+      126.3,
+      33.5,
+      17.0
+    ],
+    "bounds": [
+      10.0,
+      70.0,
+      80.0,
+      180.0
+    ],
+    "particles": 20000,
+    "hours": 72.0,
+    "mode": "nearest",
+    "max_substep": 120.0,
+    "resolution": [
+      0.352,
+      0.234
+    ],
+    "dt": 300.0,
+    "seed": 3147,
+    "profile": null,
+    "output": "/tmp/tulip-geos-final72h.npz",
+    "seconds": 445.9750351009425,
+    "total": 1.8213512528780313,
+    "python": "3.13.2",
+    "numpy": "2.2.6",
+    "compiled": true,
+    "integration_steps": 272859,
+    "particle_steps": 229134691,
+    "stage": "Compiled and indexed path, before the final allocation and pending-list cleanup; identical six-hour step counts were verified."
+  }
+}

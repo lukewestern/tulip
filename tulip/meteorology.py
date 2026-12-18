@@ -4,7 +4,9 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import os
-from .utils import degrees_to_metres
+from collections import OrderedDict
+from .utils import degrees_to_metres, horizontal_gradients
+from ._met_fields import IndexedField, PointVerticalVelocity
 
 
 def open_met_file(filepath):
@@ -54,16 +56,23 @@ class MetDataCache:
     """
     
     def __init__(self, met_dir, wind_fn_prefix, pblh_fn_prefix, 
-                 lat_min, lat_max, lon_min, lon_max, R_gas=287.05):
+                 lat_min, lat_max, lon_min, lon_max, R_gas=287.05,
+                 max_cached_days=3):
         self.met_dir = met_dir
         self.wind_fn_prefix = wind_fn_prefix
         self.pblh_fn_prefix = pblh_fn_prefix
         self.lat_min, self.lat_max = lat_min, lat_max
         self.lon_min, self.lon_max = lon_min, lon_max
         self.R_gas = R_gas
+        if max_cached_days is not None and (
+                not isinstance(max_cached_days, (int, np.integer)) or max_cached_days < 3):
+            raise ValueError("max_cached_days must be at least 3, or None")
+        self.max_cached_days = max_cached_days
         
         # Caching structures
-        self.data_cache = {}
+        # Keep the current and adjacent days without retaining every day of
+        # a long integration. The caller holds references to active data.
+        self.data_cache = OrderedDict()
         self.coordinate_cache = None
         self.current_date = None
         self.current_data = None
@@ -83,6 +92,7 @@ class MetDataCache:
         Handles both MERRA-2 (single file per day) and GEOS-FP (multiple timestamped files per day)
         """
         if date_str in self.data_cache:
+            self.data_cache.move_to_end(date_str)
             return self.data_cache[date_str]
         
         # Check if this is GEOS-FP (timestamped files) or MERRA-2 (single file)
@@ -147,7 +157,8 @@ class MetDataCache:
         if self.coordinate_cache is None:
             lon1d = ds_met['lon'].values.astype(np.float32)
             lat1d = ds_met['lat'].values.astype(np.float32)
-            lev1d = ds_met['lev'].values.astype(np.float32) * 100  # Convert hPa to Pa
+            # Nv coordinates are hybrid model-layer labels, not hPa.
+            lev1d = ds_met['lev'].values.copy()
             lon2d, lat2d = np.meshgrid(lon1d, lat1d)
             
             x, y = degrees_to_metres(lon2d, lat2d)
@@ -214,10 +225,18 @@ class MetDataCache:
         # Close datasets
         ds_met.close()
         ds_surf.close()
+
+        if self.max_cached_days is not None:
+            while len(self.data_cache) > self.max_cached_days:
+                self.data_cache.popitem(last=False)
         
         return self.data_cache[date_str]
     
-    def get_interpolated_data(self, target_time):
+    def get_particle_data(self, target_time):
+        """Prepare indexed 3D fields for the transport loop."""
+        return self.get_interpolated_data(target_time, indexed=True)
+
+    def get_interpolated_data(self, target_time, indexed=False):
         """
         Temporal interpolation using pre-computed indices and weights
         """
@@ -329,46 +348,61 @@ class MetDataCache:
             data['times_3d_ns'], target_ns, data['n_times_3d'], next_times_3d_ns, prev_times_3d_ns)
         
         if exact_3d:
-            u_interp = data['u_data'][idx1_3d].astype(np.float32)
-            v_interp = data['v_data'][idx1_3d].astype(np.float32)
-            omega_interp = data['omega_data'][idx1_3d].astype(np.float32)
-            T_interp = data['T_data'][idx1_3d].astype(np.float32)
-            # ps_interp = data['ps_data'][idx1_3d].astype(np.float32)
-            phis_interp = data['phis_data'][idx1_3d].astype(np.float32)
-            H_interp = data['H_data'][idx1_3d].astype(np.float32)
-            PL_interp = data['PL_data'][idx1_3d].astype(np.float32)
+            source1, source2 = data, None
         elif cross_day_fwd_3d and next_data is not None:
-            # Cross-day FORWARD interpolation: idx1_3d from current day, idx2_3d from next day
-            u_interp = (w1_3d * data['u_data'][idx1_3d] + w2_3d * next_data['u_data'][idx2_3d]).astype(np.float32)
-            v_interp = (w1_3d * data['v_data'][idx1_3d] + w2_3d * next_data['v_data'][idx2_3d]).astype(np.float32)
-            omega_interp = (w1_3d * data['omega_data'][idx1_3d] + w2_3d * next_data['omega_data'][idx2_3d]).astype(np.float32)
-            T_interp = (w1_3d * data['T_data'][idx1_3d] + w2_3d * next_data['T_data'][idx2_3d]).astype(np.float32)
-            # ps_interp = (w1_3d * data['ps_data'][idx1_3d] + w2_3d * next_data['ps_data'][idx2_3d]).astype(np.float32)
-            phis_interp = (w1_3d * data['phis_data'][idx1_3d] + w2_3d * next_data['phis_data'][idx2_3d]).astype(np.float32)
-            H_interp = (w1_3d * data['H_data'][idx1_3d] + w2_3d * next_data['H_data'][idx2_3d]).astype(np.float32)
-            PL_interp = (w1_3d * data['PL_data'][idx1_3d] + w2_3d * next_data['PL_data'][idx2_3d]).astype(np.float32)
+            source1, source2 = data, next_data
         elif cross_day_bwd_3d and prev_data is not None:
-            # Cross-day BACKWARD interpolation: idx1_3d=-1 refers to last time of prev day, idx2_3d from current day
-            u_interp = (w1_3d * prev_data['u_data'][-1] + w2_3d * data['u_data'][idx2_3d]).astype(np.float32)
-            v_interp = (w1_3d * prev_data['v_data'][-1] + w2_3d * data['v_data'][idx2_3d]).astype(np.float32)
-            omega_interp = (w1_3d * prev_data['omega_data'][-1] + w2_3d * data['omega_data'][idx2_3d]).astype(np.float32)
-            T_interp = (w1_3d * prev_data['T_data'][-1] + w2_3d * data['T_data'][idx2_3d]).astype(np.float32)
-            # ps_interp = (w1_3d * prev_data['ps_data'][-1] + w2_3d * data['ps_data'][idx2_3d]).astype(np.float32)
-            phis_interp = (w1_3d * prev_data['phis_data'][-1] + w2_3d * data['phis_data'][idx2_3d]).astype(np.float32)
-            H_interp = (w1_3d * prev_data['H_data'][-1] + w2_3d * data['H_data'][idx2_3d]).astype(np.float32)
-            PL_interp = (w1_3d * prev_data['PL_data'][-1] + w2_3d * data['PL_data'][idx2_3d]).astype(np.float32)
+            source1, source2 = prev_data, data
         else:
-            # Normal same-day interpolation
-            u_interp = (w1_3d * data['u_data'][idx1_3d] + w2_3d * data['u_data'][idx2_3d]).astype(np.float32)
-            v_interp = (w1_3d * data['v_data'][idx1_3d] + w2_3d * data['v_data'][idx2_3d]).astype(np.float32)
-            omega_interp = (w1_3d * data['omega_data'][idx1_3d] + w2_3d * data['omega_data'][idx2_3d]).astype(np.float32)
-            T_interp = (w1_3d * data['T_data'][idx1_3d] + w2_3d * data['T_data'][idx2_3d]).astype(np.float32)
-            # ps_interp = (w1_3d * data['ps_data'][idx1_3d] + w2_3d * data['ps_data'][idx2_3d]).astype(np.float32)
-            phis_interp = (w1_3d * data['phis_data'][idx1_3d] + w2_3d * data['phis_data'][idx2_3d]).astype(np.float32)
-            H_interp = (w1_3d * data['H_data'][idx1_3d] + w2_3d * data['H_data'][idx2_3d]).astype(np.float32)
-            PL_interp = (w1_3d * data['PL_data'][idx1_3d] + w2_3d * data['PL_data'][idx2_3d]).astype(np.float32)
-        
-        # Interpolate 2D surface data (PBLH, USTAR, HFLUX, Z0M, TLML) on hourly grid - DIFFERENT TIME GRID!
+            source1, source2 = data, data
+
+        def interpolate(key):
+            a = source1[key][idx1_3d]
+            if source2 is None:
+                getter = lambda ix: a[ix]
+            else:
+                b = source2[key][idx2_3d]
+                getter = lambda ix: w1_3d * a[ix] + w2_3d * b[ix]
+            # Heights are repeatedly searched by the transport integrator.
+            # Keeping this one field dense avoids repeating its interpolation.
+            if indexed and a.ndim == 3 and key != 'H_data':
+                return IndexedField(a.shape, getter, cache_columns=True)
+            return np.asarray(getter(tuple(slice(None) for _ in a.shape)), dtype=np.float32)
+
+        u_interp, v_interp, omega_interp, T_interp, phis_interp, H_interp, PL_interp = (
+            interpolate(key) for key in
+            ('u_data', 'v_data', 'omega_data', 'T_data', 'phis_data', 'H_data', 'PL_data'))
+
+        def tendency(key):
+            if cross_day_fwd_3d and next_data is not None:
+                a, b = data[key][idx1_3d], next_data[key][idx2_3d]
+                seconds = (next_data['times_3d_ns'][idx2_3d] - data['times_3d_ns'][idx1_3d]) / 1e9
+            elif cross_day_bwd_3d and prev_data is not None:
+                a, b = prev_data[key][-1], data[key][idx2_3d]
+                seconds = (data['times_3d_ns'][idx2_3d] - prev_data['times_3d_ns'][-1]) / 1e9
+            elif data['n_times_3d'] > 1:
+                if exact_3d:
+                    left = min(idx1_3d, data['n_times_3d'] - 2)
+                    right = left + 1
+                else:
+                    left, right = idx1_3d, idx2_3d
+                a, b = data[key][left], data[key][right]
+                seconds = (data['times_3d_ns'][right] - data['times_3d_ns'][left]) / 1e9
+                # The missing-adjacent-day fallback holds fields constant.
+                if target_ns < data['times_3d_ns'][0] or target_ns > data['times_3d_ns'][-1]:
+                    return np.zeros_like(a)
+            else:
+                return np.zeros_like(data[key][0])
+            if indexed and key == 'PL_data':
+                return IndexedField(a.shape, lambda ix: (b[ix] - a[ix]) / seconds,
+                                    dtype=np.result_type(a, seconds),
+                                    cache_columns=True)
+            return (b - a) / seconds
+
+        self._height_tendency = tendency('H_data') - tendency('phis_data')[None, :, :] / 9.81
+        self._pressure_tendency = tendency('PL_data')
+
+        # Interpolate 2D surface data on its separate hourly grid.
         next_times_2d_ns = next_data['times_2d_ns'] if (next_data and needs_next_day_2d) else None
         prev_times_2d_ns = prev_data['times_2d_ns'] if (prev_data and needs_prev_day_2d) else None
         idx1_2d, idx2_2d, w1_2d, w2_2d, exact_2d, cross_day_fwd_2d, cross_day_bwd_2d = get_interp_weights(
@@ -404,7 +438,12 @@ class MetDataCache:
                     
         # NumPy-only fast path (avoid per-timestep xarray object construction)
         height_3d = H_interp - phis_interp[np.newaxis, :, :] / 9.81
-        rho_3d = PL_interp / (self.R_gas * T_interp)
+        if indexed:
+            rho_3d = IndexedField(PL_interp.shape,
+                                  lambda ix: PL_interp[ix] / (self.R_gas * T_interp[ix]),
+                                  cache_columns=True)
+        else:
+            rho_3d = (PL_interp / (self.R_gas * T_interp)).astype(np.float32)
 
         return (
             u_interp,
@@ -413,7 +452,7 @@ class MetDataCache:
             T_interp,
             height_3d.astype(np.float32),
             PL_interp,
-            rho_3d.astype(np.float32),
+            rho_3d,
             pblh_interp,
             ustar_interp,
             Ts_interp,
@@ -421,6 +460,36 @@ class MetDataCache:
             sourfaceroughness_interp,
         )
     
+    def get_vertical_velocity_sampler(self, target_time, met_data):
+        """Evaluate the unchanged native-level chain rule only where sampled."""
+        coords = self.coordinate_cache
+        return PointVerticalVelocity(met_data, self._height_tendency, self._pressure_tendency,
+                                     coords['lat2d'][:, 0], coords['lon2d'][0, :])
+
+    def get_vertical_velocity(self, target_time, met_data=None):
+        """Convert pressure velocity to mean velocity in metres AGL per second.
+
+        Chain rule on the native hybrid levels:
+          Dz/Dt = z_t + u*z_x + v*z_y
+                  + z_p*(omega - p_t - u*p_x - v*p_y).
+        All derivatives on the right are at fixed model level. This includes
+        moving isobars and terrain, rather than assuming w=-omega/(rho*g).
+        Call immediately after get_interpolated_data when supplying met_data.
+        """
+        fields = self.get_interpolated_data(target_time) if met_data is None else met_data
+        u, v, omega, _, height, pressure = fields[:6]
+        k = np.arange(len(height))
+        km, kp = np.maximum(k - 1, 0), np.minimum(k + 1, len(k) - 1)
+        dp = pressure[kp].astype(float) - pressure[km]
+        zp = np.divide(height[kp].astype(float) - height[km], dp,
+                       out=np.zeros_like(dp), where=np.abs(dp) > 1e-8)
+        coords = self.coordinate_cache
+        lat, lon = coords['lat2d'][:, 0], coords['lon2d'][0, :]
+        zx, zy = horizontal_gradients(height, lat, lon)
+        px, py = horizontal_gradients(pressure, lat, lon)
+        return (self._height_tendency + u * zx + v * zy
+                + zp * (omega - self._pressure_tendency - u * px - v * py))
+
     def clear_cache(self):
         """Clear all caches"""
         self.data_cache.clear()
